@@ -1,12 +1,17 @@
 import sys
-from math import ceil
+import base64
+import hashlib
+import json
+import os
+import tempfile
+from math import ceil, isfinite
 from pathlib import Path
 
 import pymupdf
-from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout, QColor, QFont, QImage, QPainter, QPainterPath, QPalette, QPen,
-    QPixmap, QTextDocument, QTextOption,
+    QIcon, QKeySequence, QPixmap, QTextDocument, QTextOption,
 )
 from PySide6.QtPrintSupport import QAbstractPrintDialog, QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
@@ -23,6 +28,8 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
@@ -530,12 +537,167 @@ def clamp_selection_delta(rects, bounds, dx, dy):
     )
 
 
+def clone_session_item(item):
+    if isinstance(item, pymupdf.Rect):
+        return pymupdf.Rect(item)
+    return {**item, "rect": pymupdf.Rect(item["rect"])}
+
+
+STATE_COLLECTIONS = ("added_text", "choice_marks", "signatures", "selections")
+
+
+def snapshot_state(form_values, *collections):
+    """Immutable editable state; cached image bytes can safely be shared."""
+    pages_by_collection = []
+    for collection in collections:
+        pages = []
+        for page, entries in sorted(collection.items()):
+            if not entries:
+                continue
+            items = []
+            for entry in entries:
+                if isinstance(entry, pymupdf.Rect):
+                    items.append(tuple(entry))
+                else:
+                    items.append(tuple(sorted(
+                        (key, tuple(value) if key == "rect" else value)
+                        for key, value in entry.items()
+                    )))
+            pages.append((page, tuple(items)))
+        pages_by_collection.append(tuple(pages))
+    return (tuple(sorted(form_values.items())), *pages_by_collection)
+
+
+def state_values(state):
+    """Reconstruct independent dictionaries and Rects, without any Qt objects."""
+    values = {"form_values": dict(state[0])}
+    for name, pages in zip(STATE_COLLECTIONS, state[1:]):
+        collection = {}
+        for page, items in pages:
+            entries = []
+            for item in items:
+                if name == "selections":
+                    entries.append(pymupdf.Rect(item))
+                else:
+                    entry = dict(item)
+                    entry["rect"] = pymupdf.Rect(entry["rect"])
+                    entries.append(entry)
+            collection[page] = entries
+        values[name] = collection
+    return values
+
+
+def source_fingerprint(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def session_state_data(state):
+    values = state_values(state)
+    result = {"form_values": values["form_values"]}
+    for name in STATE_COLLECTIONS:
+        pages = {}
+        for page, entries in values[name].items():
+            items = []
+            for entry in entries:
+                if name == "selections":
+                    items.append(list(entry))
+                else:
+                    item = {key: value for key, value in entry.items() if key != "image"}
+                    item["rect"] = list(entry["rect"])
+                    if name == "signatures":
+                        item["image"] = base64.b64encode(entry["image"]).decode("ascii")
+                    items.append(item)
+            pages[str(page)] = items
+        result[name] = pages
+    return result
+
+
+def load_session_state(data, document):
+    """Validate semantic edits and regenerate caches before touching active work."""
+    if not isinstance(data, dict):
+        raise ValueError("Invalid editable state.")
+    forms = data.get("form_values")
+    fields = {field["name"]: field for field in read_form_fields(document)}
+    if not isinstance(forms, dict):
+        raise ValueError("Invalid form values.")
+    for name, value in forms.items():
+        if name not in fields:
+            raise ValueError(f"The source has no form field named {name}.")
+        checkbox = fields[name]["type"] == pymupdf.PDF_WIDGET_TYPE_CHECKBOX
+        if (checkbox and type(value) is not bool) or (not checkbox and not isinstance(value, str)):
+            raise ValueError(f"Invalid value for form field {name}.")
+    collections = []
+    for name in STATE_COLLECTIONS:
+        pages = data.get(name)
+        if not isinstance(pages, dict):
+            raise ValueError(f"Invalid {name} collection.")
+        collection = {}
+        for key, items in pages.items():
+            if not isinstance(key, str) or not key.isdecimal() or str(int(key)) != key:
+                raise ValueError("Invalid page index.")
+            page_index = int(key)
+            if not 0 <= page_index < document.page_count or not isinstance(items, list):
+                raise ValueError("A session object refers to an invalid page.")
+            page = document[page_index]
+            bounds = page.rect * page.derotation_matrix
+            entries = []
+            for item in items:
+                if name != "selections" and not isinstance(item, dict):
+                    raise ValueError("Invalid session object.")
+                coordinates = item if name == "selections" else item.get("rect")
+                if (
+                    not isinstance(coordinates, list) or len(coordinates) != 4
+                    or any(type(value) not in (int, float) or not isfinite(value) for value in coordinates)
+                ):
+                    raise ValueError("Invalid rectangle coordinates.")
+                rect = pymupdf.Rect(coordinates)
+                if rect.is_empty or not rect.is_valid or not bounds.contains(rect):
+                    raise ValueError("A session rectangle is outside its PDF page.")
+                if name == "selections":
+                    entries.append(rect)
+                    continue
+                entry = {"rect": rect}
+                if name == "added_text":
+                    text, family, size = item.get("text"), item.get("font_family"), item.get("font_size")
+                    if (
+                        not isinstance(text, str) or not text.strip() or not isinstance(family, str) or not family
+                        or type(size) not in (int, float) or not isfinite(size) or not 4 <= size <= 1000
+                    ):
+                        raise ValueError("Invalid text or font settings.")
+                    entry.update(text=text, font_family=family, font_size=size,
+                                 image=render_text(text, family, size, rect, page.rotation))
+                elif name == "choice_marks":
+                    style, size = item.get("style"), item.get("size")
+                    if style not in ("x", "check", "dot", "square") or type(size) is not int or not 4 <= size <= 72:
+                        raise ValueError("Invalid choice mark settings.")
+                    entry.update(style=style, size=size, image=render_choice_mark(style, size, rect, page.rotation))
+                else:
+                    encoded = item.get("image")
+                    if not isinstance(encoded, str):
+                        raise ValueError("Invalid signature image.")
+                    image = base64.b64decode(encoded, validate=True)
+                    if not image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8")) or QImage.fromData(image).isNull():
+                        raise ValueError("Invalid PNG/JPEG signature image.")
+                    entry["image"] = image
+                entries.append(entry)
+            collection[page_index] = entries
+        collections.append(collection)
+    return snapshot_state(forms, *collections)
+
+
 class PageCanvas(QWidget):
     """Page image with selection drawing in PDF page coordinates."""
 
     object_selection_changed = Signal(bool)
     nudge_requested = Signal(float, float)
     signature_resize_requested = Signal(object, object)
+    object_resize_requested = Signal(object, object)
+    clipboard_requested = Signal(str)
+    escape_requested = Signal()
 
     def __init__(self, selection_callback, move_callback, edit_callback, delete_callback, parent=None):
         super().__init__(parent)
@@ -555,6 +717,7 @@ class PageCanvas(QWidget):
         self.double_click_selection = []
         self.reset_object_gesture()
         self.active_tool = None
+        self.output_preview = False
         self.drag_start = None
         self.drag_end = None
         self.setMinimumSize(640, 480)
@@ -603,6 +766,8 @@ class PageCanvas(QWidget):
         self.selected_objects = list(selected)
         self.double_click_selection = []
         self.reset_object_gesture()
+        self.drag_start = None
+        self.drag_end = None
         self.object_selection_changed.emit(bool(selected))
         self.update()
 
@@ -616,6 +781,8 @@ class PageCanvas(QWidget):
         self.resize_aspect = None
         self.resize_press_position = None
         self.resize_preview = None
+        self.resize_corner = None
+        self.marquee_selection = None
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -625,6 +792,8 @@ class PageCanvas(QWidget):
             return
 
         painter.drawPixmap(0, 0, self.pixmap)
+        if self.output_preview:
+            return
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(QColor(210, 30, 45), 2))
         painter.setBrush(QColor(210, 30, 45, 75))
@@ -641,8 +810,7 @@ class PageCanvas(QWidget):
                     dx, dy = self.move_delta
                     rect = pymupdf.Rect(rect.x0 + dx, rect.y0 + dy, rect.x1 + dx, rect.y1 + dy)
                 painter.drawRect(self._pdf_rect_to_display(rect))
-        handle = self._signature_handle()
-        if handle is not None:
+        for handle in self._resize_handles().values():
             painter.setPen(QPen(QColor(30, 90, 200), 1))
             painter.setBrush(QColor(255, 255, 255))
             painter.drawRect(handle)
@@ -653,21 +821,29 @@ class PageCanvas(QWidget):
             painter.drawRect(QRectF(self.drag_start, self.drag_end).normalized())
 
     def mousePressEvent(self, event):
+        if self.output_preview:
+            return super().mousePressEvent(event)
         if self.active_tool == "edit" and event.button() == Qt.MouseButton.LeftButton:
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-            handle = self._signature_handle()
-            if not shift and handle is not None and handle.contains(event.position()):
-                entry = self.selected_objects[0]["item"]
-                image = QImage.fromData(entry["image"])
-                if not image.isNull():
+            corner = next((
+                name for name, handle in self._resize_handles().items() if handle.contains(event.position())
+            ), None)
+            if not shift and corner is not None:
+                selected = self.selected_objects[0]
+                entry = selected["item"]
+                image = QImage.fromData(entry["image"]) if selected["type"] == "signature" else None
+                if image is None or not image.isNull():
                     self.reset_object_gesture()
                     self.double_click_selection = []
-                    self.resize_original = pymupdf.Rect(entry["rect"])
-                    self.resize_anchor = self._display_point_to_pdf(
-                        self._pdf_rect_to_display(entry["rect"]).topLeft()
-                    )
-                    self.resize_aspect = image.width() / image.height()
+                    rect = entry if selected["type"] == "redact" else entry["rect"]
+                    self.resize_original = pymupdf.Rect(rect)
+                    self.resize_corner = corner
+                    display = self._pdf_rect_to_display(rect)
+                    opposite = {"tl": display.bottomRight(), "tr": display.bottomLeft(),
+                                "bl": display.topRight(), "br": display.topLeft()}
+                    self.resize_anchor = self._display_point_to_pdf(opposite[corner])
+                    self.resize_aspect = image.width() / image.height() if image is not None else None
                     self.resize_press_position = event.position()
                     event.accept()
                     return
@@ -701,6 +877,10 @@ class PageCanvas(QWidget):
             if not shift and clicked is not None and self.selected_objects:
                 self.move_start = self._display_point_to_pdf(event.position())
                 self.move_press_position = event.position()
+            elif clicked is None and self._inside_page(event.position()):
+                self.drag_start = event.position()
+                self.drag_end = self.drag_start
+                self.marquee_selection = previous[:] if shift else []
             self.update()
             event.accept()
             return
@@ -719,7 +899,7 @@ class PageCanvas(QWidget):
     def mouseMoveEvent(self, event):
         if self.resize_original is not None:
             if (event.position() - self.resize_press_position).manhattanLength() >= 5:
-                self.resize_preview = self._resized_signature_rect(event.position())
+                self.resize_preview = self._resized_object_rect(event.position())
             else:
                 self.resize_preview = None
             self.update()
@@ -739,24 +919,51 @@ class PageCanvas(QWidget):
             event.accept()
             return
         if self.active_tool == "edit":
-            handle = self._signature_handle()
+            corner = next((
+                name for name, handle in self._resize_handles().items() if handle.contains(event.position())
+            ), None)
             self.setCursor(
-                Qt.CursorShape.SizeFDiagCursor if handle is not None and handle.contains(event.position())
+                (Qt.CursorShape.SizeFDiagCursor if corner in ("tl", "br") else Qt.CursorShape.SizeBDiagCursor)
+                if corner is not None
                 else Qt.CursorShape.ArrowCursor
             )
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self.marquee_selection is not None and event.button() == Qt.MouseButton.LeftButton:
+            start = self.drag_start
+            end = self._clamp_to_page(event.position())
+            selected = self.marquee_selection[:]
+            if (end - start).manhattanLength() >= 5:
+                first, last = self._display_point_to_pdf(start), self._display_point_to_pdf(end)
+                area = pymupdf.Rect(min(first.x, last.x), min(first.y, last.y),
+                                    max(first.x, last.x), max(first.y, last.y))
+                for kind, entries in (
+                    ("text", self.added_text), ("mark", self.choice_marks),
+                    ("signature", self.signatures), ("redact", self.selections),
+                ):
+                    for entry in entries:
+                        rect = entry if kind == "redact" else entry["rect"]
+                        if area.contains(rect) and not any(ref["item"] is entry for ref in selected):
+                            selected.append({"type": kind, "page": self.page.number, "item": entry})
+            self.set_selected_objects(selected)
+            event.accept()
+            return
         if self.resize_original is not None and event.button() == Qt.MouseButton.LeftButton:
-            rect = self._resized_signature_rect(event.position())
-            entry = self.selected_objects[0]["item"]
+            rect = self._resized_object_rect(event.position())
+            selected = self.selected_objects[0]
+            entry = selected["item"]
+            original = entry if selected["type"] == "redact" else entry["rect"]
             changed = (
                 (event.position() - self.resize_press_position).manhattanLength() >= 5
-                and rect != entry["rect"]
+                and rect != original
             )
             self.reset_object_gesture()
             if changed:
-                self.signature_resize_requested.emit(entry, rect)
+                if selected["type"] == "signature":
+                    self.signature_resize_requested.emit(entry, rect)
+                else:
+                    self.object_resize_requested.emit(selected, rect)
             self.update()
             event.accept()
             return
@@ -801,6 +1008,8 @@ class PageCanvas(QWidget):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
+        if self.output_preview:
+            return super().mouseDoubleClickEvent(event)
         if self.active_tool == "edit" and event.button() == Qt.MouseButton.LeftButton:
             self.reset_object_gesture()
             if self.double_click_selection:
@@ -818,6 +1027,22 @@ class PageCanvas(QWidget):
         super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and QApplication.focusWidget() is self:
+            self.escape_requested.emit()
+            event.accept()
+            return
+        if self.output_preview:
+            return super().keyPressEvent(event)
+        clipboard_keys = {Qt.Key.Key_C: "copy", Qt.Key.Key_V: "paste", Qt.Key.Key_D: "duplicate"}
+        if (
+            self.active_tool == "edit" and event.key() in clipboard_keys
+            and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+            and QApplication.focusWidget() is self and QApplication.activeModalWidget() is None
+        ):
+            self.reset_object_gesture()
+            self.clipboard_requested.emit(clipboard_keys[event.key()])
+            event.accept()
+            return
         directions = {
             Qt.Key.Key_Left: (-1, 0), Qt.Key.Key_Right: (1, 0),
             Qt.Key.Key_Up: (0, -1), Qt.Key.Key_Down: (0, 1),
@@ -875,20 +1100,48 @@ class PageCanvas(QWidget):
         bounds = self.page.rect * self.page.derotation_matrix
         return clamp_selection_delta(rects, bounds, point.x - self.move_start.x, point.y - self.move_start.y)
 
-    def _signature_handle(self):
+    def _resize_handles(self):
         if (
             self.active_tool != "edit" or len(self.selected_objects) != 1
-            or self.selected_objects[0]["type"] != "signature" or self.page is None
+            or self.selected_objects[0]["type"] not in ("signature", "text", "redact")
+            or self.page is None or self.output_preview
         ):
-            return None
+            return {}
+        selected = self.selected_objects[0]
         rect = self.resize_preview
         if rect is None:
-            rect = self.selected_objects[0]["item"]["rect"]
+            rect = selected["item"] if selected["type"] == "redact" else selected["item"]["rect"]
             if self.move_start is not None:
                 dx, dy = self.move_delta
                 rect = pymupdf.Rect(rect.x0 + dx, rect.y0 + dy, rect.x1 + dx, rect.y1 + dy)
-        corner = self._pdf_rect_to_display(rect).bottomRight()
-        return QRectF(corner.x() - 5, corner.y() - 5, 10, 10)
+        display = self._pdf_rect_to_display(rect)
+        corners = {"br": display.bottomRight()}
+        if selected["type"] != "signature":
+            corners.update(tl=display.topLeft(), tr=display.topRight(), bl=display.bottomLeft())
+        return {name: QRectF(point.x() - 5, point.y() - 5, 10, 10) for name, point in corners.items()}
+
+    def _signature_handle(self):
+        if len(self.selected_objects) == 1 and self.selected_objects[0]["type"] == "signature":
+            return self._resize_handles().get("br")
+        return None
+
+    def _resized_object_rect(self, position):
+        if self.resize_aspect is not None:
+            return self._resized_signature_rect(position)
+        anchor = self.resize_anchor * self.page.rotation_matrix
+        point = self._display_point_to_pdf(position) * self.page.rotation_matrix
+        bounds = self.page.rect
+        # Keep each dragged corner on its original side of the fixed opposite corner.
+        x = min(max(point.x, bounds.x0), anchor.x - 1) if "l" in self.resize_corner else (
+            max(min(point.x, bounds.x1), anchor.x + 1)
+        )
+        y = min(max(point.y, bounds.y0), anchor.y - 1) if "t" in self.resize_corner else (
+            max(min(point.y, bounds.y1), anchor.y + 1)
+        )
+        rect = pymupdf.Rect(min(x, anchor.x), min(y, anchor.y), max(x, anchor.x), max(y, anchor.y))
+        if not bounds.contains(rect):
+            return pymupdf.Rect(self.resize_original)
+        return rect * self.page.derotation_matrix
 
     def _resized_signature_rect(self, position):
         # Resolve the visible corner using the existing PDF rotation matrices.
@@ -938,8 +1191,19 @@ class PageCanvas(QWidget):
 
 class EditsTree(QTreeWidget):
     delete_requested = Signal()
+    clipboard_requested = Signal(str)
+    escape_requested = Signal()
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.escape_requested.emit()
+            event.accept()
+            return
+        clipboard_keys = {Qt.Key.Key_C: "copy", Qt.Key.Key_V: "paste", Qt.Key.Key_D: "duplicate"}
+        if event.key() in clipboard_keys and event.modifiers() == Qt.KeyboardModifier.ControlModifier:
+            self.clipboard_requested.emit(clipboard_keys[event.key()])
+            event.accept()
+            return
         if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
             self.delete_requested.emit()
             event.accept()
@@ -954,6 +1218,8 @@ class VelumWindow(QMainWindow):
         self.resize(1000, 800)
         self.document = None
         self.source_path = None
+        self.source_hash = None
+        self.session_path = None
         self.zoom = 1.25
         self.selections = {}
         self.form_values = {}
@@ -967,8 +1233,33 @@ class VelumWindow(QMainWindow):
         self.signatures = {}
         self.signature_image = None
         self.preview_document = None
+        self.output_document = None
+        self.preview_state = None
         self.active_tool = None
         self.tool_buttons = {}
+        self.dirty = False
+        self.object_clipboard = []
+        self.saved_state = self.edit_state()
+        self.history = [self.saved_state]
+        self.history_index = 0
+        self.restoring_history = False
+
+        file_menu = self.menuBar().addMenu("File")
+        for label, shortcut, callback in (
+            ("Open PDF", QKeySequence.StandardKey.Open, self.open_pdf),
+            ("Save PDF", QKeySequence.StandardKey.Save, self.save_pdf),
+            ("Print", QKeySequence.StandardKey.Print, self.print_pdf),
+        ):
+            action = file_menu.addAction(label)
+            action.setShortcut(QKeySequence(shortcut))
+            action.triggered.connect(callback)
+        file_menu.addSeparator()
+        open_session = file_menu.addAction("Open VELUM Session…", self.open_session)
+        open_session.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        open_session.setToolTip("Reopen editable work after verifying its source PDF.")
+        save_session = file_menu.addAction("Save VELUM Session…", self.save_session)
+        save_session.setShortcut(QKeySequence("Ctrl+Shift+S"))
+        save_session.setToolTip("Preserve editable objects in a .velum file; Save PDF creates the finished PDF.")
 
         toolbar = QToolBar("Document")
         self.addToolBar(toolbar)
@@ -1045,6 +1336,14 @@ class VelumWindow(QMainWindow):
         clear_signatures_button = QPushButton("Clear Signatures")
         clear_signatures_button.clicked.connect(self.clear_signatures)
         output_toolbar.addWidget(clear_signatures_button)
+        self.editing_widgets = [
+            fill_button, self.delete_selected_button, clear_button, clear_text_button,
+            clear_signatures_button, *self.tool_buttons.values(),
+        ]
+        self.preview_button = QPushButton("Preview Output")
+        self.preview_button.setCheckable(True)
+        self.preview_button.toggled.connect(self.toggle_output_preview)
+        output_toolbar.addWidget(self.preview_button)
 
         self.page_view = PageCanvas(
             self.place_region, self.nudge_selected, self.edit_selected_item, self.delete_selected
@@ -1052,6 +1351,9 @@ class VelumWindow(QMainWindow):
         self.page_view.object_selection_changed.connect(self.delete_selected_button.setEnabled)
         self.page_view.nudge_requested.connect(self.nudge_selected)
         self.page_view.signature_resize_requested.connect(self.resize_signature)
+        self.page_view.object_resize_requested.connect(self.resize_object)
+        self.page_view.clipboard_requested.connect(self.clipboard_operation)
+        self.page_view.escape_requested.connect(self.escape_editor)
 
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidget(self.page_view)
@@ -1066,6 +1368,8 @@ class VelumWindow(QMainWindow):
         self.edits_tree.itemSelectionChanged.connect(self.edits_selection_changed)
         self.edits_tree.itemDoubleClicked.connect(self.edit_sidebar_item)
         self.edits_tree.delete_requested.connect(self.delete_selected)
+        self.edits_tree.clipboard_requested.connect(self.clipboard_operation)
+        self.edits_tree.escape_requested.connect(self.escape_editor)
         self.edits_dock = QDockWidget("Edits", self)
         self.edits_dock.setObjectName("EditsDock")
         self.edits_dock.setWidget(self.edits_tree)
@@ -1073,6 +1377,41 @@ class VelumWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.edits_dock)
         output_toolbar.addAction(self.edits_dock.toggleViewAction())
         self.page_view.object_selection_changed.connect(self.sync_edits_selection)
+        self.page_view.object_selection_changed.connect(self.update_status)
+        self.pages_list = QListWidget()
+        self.pages_list.setIconSize(QSize(120, 160))
+        self.pages_list.setUniformItemSizes(True)
+        self.pages_list.currentRowChanged.connect(
+            lambda row: self.page_number.setValue(row + 1) if row >= 0 else None
+        )
+        self.pages_dock = QDockWidget("Pages", self)
+        self.pages_dock.setObjectName("PagesDock")
+        self.pages_dock.setWidget(self.pages_list)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.pages_dock)
+        self.thumbnail_page = 0
+        self.thumbnail_timer = QTimer(self)
+        self.thumbnail_timer.setInterval(10)
+        self.thumbnail_timer.timeout.connect(self.render_next_thumbnail)
+        view_menu = self.menuBar().addMenu("View")
+        view_menu.addAction(self.pages_dock.toggleViewAction())
+        view_menu.addAction(self.edits_dock.toggleViewAction())
+        view_menu.addSeparator()
+        view_menu.addAction("Fit Page", lambda: self.fit_view(False))
+        view_menu.addAction("Fit Width", lambda: self.fit_view(True))
+        edit_menu = self.menuBar().addMenu("Edit")
+        self.undo_action = edit_menu.addAction("Undo", lambda: self.step_history(-1))
+        self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
+        self.undo_action.setToolTip("Undo the last completed document edit.")
+        self.redo_action = edit_menu.addAction("Redo", lambda: self.step_history(1))
+        self.redo_action.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        self.redo_action.setToolTip("Restore the last undone document edit.")
+        edit_menu.addSeparator()
+        for label, operation in (
+            ("Duplicate Selected\tCtrl+D", "duplicate"),
+            ("Copy Selected\tCtrl+C", "copy"), ("Paste\tCtrl+V", "paste"),
+        ):
+            action = edit_menu.addAction(label, lambda checked=False, op=operation: self.clipboard_operation(op))
+            self.editing_widgets.append(action)
         self.refresh_edits()
 
         self.previous_button.setEnabled(False)
@@ -1130,6 +1469,87 @@ class VelumWindow(QMainWindow):
             self.edits_tree.blockSignals(blocked)
         self.sync_edits_selection()
         self.edits_tree.verticalScrollBar().setValue(scroll)
+        self.update_dirty()
+
+    def edit_state(self):
+        return snapshot_state(self.form_values, *(getattr(self, name) for name in STATE_COLLECTIONS))
+
+    def restore_editable_state(self, state):
+        previous = {name: getattr(self, name) for name in ("form_values", *STATE_COLLECTIONS)}
+        for name, value in state_values(state).items():
+            setattr(self, name, value)
+        try:
+            self.refresh_preview()
+        except Exception:
+            for name, value in previous.items():
+                setattr(self, name, value)
+            raise
+        self.page_view.set_selected_objects([])
+
+    def reset_history(self):
+        self.history = [self.edit_state()]
+        self.history_index = 0
+
+    def step_history(self, direction):
+        target = self.history_index + direction
+        if self.output_document is not None or self.document is None or not 0 <= target < len(self.history):
+            return
+        self.restoring_history = True
+        try:
+            self.restore_editable_state(self.history[target])
+            self.history_index = target
+        except Exception as error:
+            QMessageBox.critical(self, "Cannot restore edit", str(error))
+        finally:
+            self.restoring_history = False
+        self.update_dirty()
+
+    def update_history_actions(self):
+        editing = self.document is not None and self.output_document is None
+        self.undo_action.setEnabled(editing and self.history_index > 0)
+        self.redo_action.setEnabled(editing and self.history_index + 1 < len(self.history))
+
+    def update_dirty(self):
+        state = self.edit_state()
+        if not self.restoring_history and state != self.history[self.history_index]:
+            self.history = self.history[:self.history_index + 1] + [state]
+            self.history = self.history[-75:]
+            self.history_index = len(self.history) - 1
+        self.dirty = state != self.saved_state
+        self.update_history_actions()
+        title = f"VELUM — {self.source_path.name}" if self.source_path else "VELUM"
+        if self.session_path is not None:
+            title += f" — {self.session_path.name}"
+        self.setWindowTitle(title + (" *" if self.dirty else ""))
+        self.update_status()
+
+    def update_status(self, selected=None):
+        total = self.document.page_count if self.document is not None else 0
+        page = self.page_number.value() if total else 0
+        count = len(self.page_view.selected_objects)
+        prefix = "Output preview | " if self.output_document is not None else ""
+        self.statusBar().showMessage(f"{prefix}Page {page} / {total} | {self.zoom:.0%} | {count} selected")
+
+    def escape_editor(self):
+        if self.output_document is not None:
+            self.exit_output_preview()
+            return
+        self.page_view.set_selected_objects([])
+        if self.active_tool != "edit":
+            self.set_tool(None)
+
+    def confirm_unsaved(self):
+        if not self.dirty:
+            return True
+        answer = QMessageBox.warning(
+            self, "Unsaved changes", "Save your changes before continuing?",
+            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer == QMessageBox.StandardButton.Save:
+            return bool(self.save_pdf())
+        return answer == QMessageBox.StandardButton.Discard
 
     def sync_edits_selection(self, selected=None):
         if self.syncing_edits:
@@ -1208,6 +1628,8 @@ class VelumWindow(QMainWindow):
         self.edit_selected_item(ref)
 
     def open_pdf(self):
+        if not self.confirm_unsaved():
+            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open PDF", "", "PDF documents (*.pdf)"
         )
@@ -1216,43 +1638,207 @@ class VelumWindow(QMainWindow):
 
         try:
             document = pymupdf.open(path)
-            if document.page_count < 1:
+            if not document.is_pdf or document.needs_pass or document.page_count < 1:
                 document.close()
-                raise ValueError("The selected PDF has no pages.")
+                raise ValueError("Choose an accessible, unencrypted PDF with at least one page.")
+            try:
+                fingerprint = source_fingerprint(path)
+                document[0].get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom))
+            except Exception:
+                document.close()
+                raise
         except Exception as error:
             QMessageBox.critical(self, "Cannot open PDF", str(error))
             return
 
-        if self.preview_document is not None:
-            self.preview_document.close()
-            self.preview_document = None
-        if self.document is not None:
-            self.document.close()
-        self.document = document
-        self.source_path = Path(path).resolve()
-        self.selections = {}
-        self.form_values = {}
-        self.original_form_values = {}
-        self.added_text = {}
-        self.choice_marks = {}
-        self.signatures = {}
-        self.signature_image = None
+        self.install_document(document, Path(path).resolve(), fingerprint,
+                              snapshot_state({}, {}, {}, {}, {}))
+
+    def install_document(self, document, path, fingerprint, state, preview=None, page_number=1, session_path=None):
+        """Adopt an already validated document and editable state as a clean baseline."""
+        self.exit_output_preview()
+        old_document, old_preview = self.document, self.preview_document
         self.set_tool(None)
-        self.setWindowTitle(f"VELUM — {Path(path).name}")
+        self.document = document
+        self.preview_document = preview
+        self.source_path = path
+        self.source_hash = fingerprint
+        self.session_path = session_path
+        for name, value in state_values(state).items():
+            setattr(self, name, value)
+        self.original_form_values = {}
+        self.signature_image = None
+        self.saved_state = self.edit_state()
+        self.reset_history()
+        self.object_clipboard = []
         self.page_number.blockSignals(True)
         self.page_number.setRange(1, document.page_count)
-        self.page_number.setValue(1)
+        self.page_number.setValue(page_number)
         self.page_number.blockSignals(False)
         self.page_number.setEnabled(True)
         self.page_total.setText(f"of {document.page_count}")
         self.update_navigation()
-        self.show_page(1)
+        self.show_page(page_number)
+        self.rebuild_thumbnails()
         self.refresh_edits()
+        if old_preview is not None:
+            old_preview.close()
+        if old_document is not None:
+            old_document.close()
+
+    def save_session(self):
+        if not self.require_document():
+            return False
+        suggested = self.session_path or self.source_path.with_suffix(".velum")
+        dialog = QFileDialog(self, "Save VELUM Session")
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
+        dialog.setNameFilter("VELUM sessions (*.velum)")
+        dialog.setDefaultSuffix("velum")
+        dialog.selectFile(str(suggested))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        target = Path(dialog.selectedFiles()[0]).resolve()
+        temporary = None
+        try:
+            if self.is_source_path(target) or target.suffix.lower() != ".velum":
+                raise ValueError("Choose a .velum file that is different from the source PDF.")
+            fingerprint = source_fingerprint(self.source_path)
+            if fingerprint != self.source_hash:
+                raise ValueError("The source PDF has changed on disk. The session was not saved.")
+            payload = {
+                "format": "VELUM", "version": 1,
+                "source": {"path": str(self.source_path), "filename": self.source_path.name,
+                           "sha256": fingerprint},
+                "page": self.page_number.value(), "state": session_state_data(self.edit_state()),
+            }
+            # Replace only after a complete write; a failed save leaves the previous session intact.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                             prefix=".velum-", suffix=".tmp", delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(payload, stream, ensure_ascii=False, allow_nan=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, target)
+            temporary = None
+        except Exception as error:
+            QMessageBox.critical(self, "Cannot save session", str(error))
+            return False
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self.session_path = target
+        self.saved_state = self.edit_state()
+        self.update_dirty()
+        QMessageBox.information(self, "Session saved", f"Saved editable VELUM session to:\n{target}")
+        return True
+
+    def open_session(self):
+        if not self.confirm_unsaved():
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, "Open VELUM Session", "", "VELUM sessions (*.velum)")
+        if not filename:
+            return
+        document = preview = None
+        try:
+            session_path = Path(filename).resolve()
+            payload = json.loads(session_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(payload, dict) or payload.get("format") != "VELUM"
+                or type(payload.get("version")) is not int or payload["version"] != 1
+            ):
+                raise ValueError("This is not a supported VELUM version 1 session.")
+            source = payload.get("source")
+            if not isinstance(source, dict) or not isinstance(source.get("path"), str) or not source["path"]:
+                raise ValueError("The session has no valid source PDF path.")
+            expected = source.get("sha256")
+            if not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
+                raise ValueError("The session has no valid source fingerprint.")
+            path = Path(source["path"])
+            if not path.is_absolute():
+                raise ValueError("The session source path must be absolute.")
+            if not path.exists():
+                located, _ = QFileDialog.getOpenFileName(
+                    self, f"Locate source PDF: {source.get('filename', path.name)}", "", "PDF documents (*.pdf)"
+                )
+                if not located:
+                    return
+                path = Path(located)
+            path = path.resolve()
+            if source_fingerprint(path) != expected:
+                raise ValueError("The source PDF SHA-256 does not match this session. Current work was kept.")
+            document = pymupdf.open(path)
+            if not document.is_pdf or document.needs_pass or document.page_count < 1:
+                raise ValueError("The session source must be an accessible, unencrypted PDF.")
+            state = load_session_state(payload.get("state"), document)
+            values = state_values(state)
+            preview = create_processed_document(
+                path, {}, values["form_values"], values["added_text"], values["choice_marks"], values["signatures"]
+            )
+            page = payload.get("page", 1)
+            if type(page) is not int or not 1 <= page <= document.page_count:
+                raise ValueError("Invalid current page in session.")
+            preview[page - 1].get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom))
+            if source_fingerprint(path) != expected:
+                raise ValueError("The source PDF changed while loading the session.")
+            self.install_document(document, path, expected, state, preview, page, session_path)
+            document = preview = None  # Ownership transferred to the window.
+        except Exception as error:
+            QMessageBox.critical(self, "Cannot open session", str(error))
+        finally:
+            if preview is not None:
+                preview.close()
+            if document is not None:
+                document.close()
+
+    def rebuild_thumbnails(self):
+        self.thumbnail_timer.stop()
+        self.pages_list.blockSignals(True)
+        self.pages_list.clear()
+        if self.document is not None:
+            for index in range(self.document.page_count):
+                item = QListWidgetItem(f"Page {index + 1}", self.pages_list)
+                item.setSizeHint(QSize(170, 175))
+            self.pages_list.setCurrentRow(self.page_number.value() - 1)
+        self.pages_list.blockSignals(False)
+        self.thumbnail_page = 0
+        if self.document is not None:
+            self.thumbnail_timer.start()
+
+    def render_next_thumbnail(self):
+        if self.document is None or self.thumbnail_page >= self.document.page_count:
+            self.thumbnail_timer.stop()
+            return
+        index = self.thumbnail_page
+        self.thumbnail_page += 1
+        try:
+            page = self.document[index]
+            scale = min(120 / page.rect.width, 160 / page.rect.height)
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB)
+            image = QImage(
+                pixmap.samples, pixmap.width, pixmap.height, pixmap.stride,
+                QImage.Format.Format_RGB888,
+            ).copy()
+            self.pages_list.item(index).setIcon(QIcon(QPixmap.fromImage(image)))
+        except Exception as error:
+            self.pages_list.item(index).setToolTip(f"Thumbnail unavailable: {error}")
+
+    def fit_view(self, width_only):
+        if self.document is None:
+            return
+        page = self.document[self.page_number.value() - 1]
+        viewport = self.scroll_area.viewport().size()
+        scale = max(1, viewport.width() - 6) / page.rect.width
+        if not width_only:
+            scale = min(scale, max(1, viewport.height() - 6) / page.rect.height)
+        self.zoom = max(0.01, min(10.0, scale))
+        self.show_page(self.page_number.value())
 
     def show_page(self, page_number):
         if self.document is None:
             return
-        display_document = self.preview_document if self.preview_document is not None else self.document
+        display_document = self.output_document if self.output_document is not None else (
+            self.preview_document if self.preview_document is not None else self.document
+        )
         page = display_document[page_number - 1]
         pixmap = page.get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom), alpha=False)
         pixels = bytes(pixmap.samples)
@@ -1274,6 +1860,10 @@ class VelumWindow(QMainWindow):
             self.signatures.get(page_number - 1, []),
         )
         self.update_navigation()
+
+        self.pages_list.blockSignals(True)
+        self.pages_list.setCurrentRow(page_number - 1)
+        self.pages_list.blockSignals(False)
 
     def add_selection(self, rect):
         page_index = self.page_number.value() - 1
@@ -1365,6 +1955,108 @@ class VelumWindow(QMainWindow):
         except Exception as error:
             entries.pop()
             QMessageBox.critical(self, "Cannot place content", str(error))
+
+    def clipboard_operation(self, operation):
+        if self.document is None or self.output_document is not None:
+            return
+        if operation in ("copy", "duplicate"):
+            selected = self.page_view.selected_objects
+            if not selected:
+                return
+            payload = [
+                {"type": ref["type"], "item": clone_session_item(ref["item"]),
+                 "rotation": self.document[ref["page"]].rotation}
+                for ref in selected
+            ]
+            if operation == "copy":
+                self.object_clipboard = payload
+                return
+        else:
+            payload = self.object_clipboard
+        if not payload:
+            return
+        page_index = self.page_number.value() - 1
+        page = self.document[page_index]
+        bounds = page.rect * page.derotation_matrix
+        copies = [{**ref, "page": page_index, "item": clone_session_item(ref["item"])} for ref in payload]
+        rects = [ref["item"] if ref["type"] == "redact" else ref["item"]["rect"] for ref in copies]
+        width = max(rect.x1 for rect in rects) - min(rect.x0 for rect in rects)
+        height = max(rect.y1 for rect in rects) - min(rect.y0 for rect in rects)
+        if width > bounds.width or height > bounds.height:
+            QMessageBox.information(self, "Cannot paste", "The selected group is too large for this page.")
+            return
+        dx, dy = clamp_selection_delta(rects, bounds, 12, 12)
+        try:
+            for ref, rect in zip(copies, rects):
+                rect.x0, rect.y0, rect.x1, rect.y1 = rect.x0 + dx, rect.y0 + dy, rect.x1 + dx, rect.y1 + dy
+                entry = ref["item"]
+                if ref["rotation"] != page.rotation:
+                    if ref["type"] == "text":
+                        entry["image"] = render_text(
+                            entry["text"], entry["font_family"], entry["font_size"], rect, page.rotation
+                        )
+                    elif ref["type"] == "mark":
+                        entry["image"] = render_choice_mark(entry["style"], entry["size"], rect, page.rotation)
+            collections = {"text": self.added_text, "signature": self.signatures,
+                           "mark": self.choice_marks, "redact": self.selections}
+            for ref in copies:
+                collections[ref["type"]].setdefault(page_index, []).append(ref["item"])
+            try:
+                self.refresh_preview()
+            except Exception:
+                for ref in copies:
+                    entries = collections[ref["type"]][page_index]
+                    entries[:] = [item for item in entries if item is not ref["item"]]
+                raise
+        except Exception as error:
+            QMessageBox.warning(self, "Cannot paste", str(error))
+            return
+        self.set_tool("edit")
+        self.page_view.set_selected_objects([
+            {"type": ref["type"], "page": page_index, "item": ref["item"]} for ref in copies
+        ])
+
+    def resize_object(self, selected, rect):
+        if self.active_tool != "edit" or len(self.page_view.selected_objects) != 1:
+            return
+        entry = selected["item"]
+        kind = selected["type"]
+        collection = self.added_text if kind == "text" else self.selections
+        if not any(item is entry for item in collection.get(selected["page"], [])):
+            return
+        image = None
+        if kind == "text":
+            try:
+                image = render_text(
+                    entry["text"], entry["font_family"], entry["font_size"], rect,
+                    self.document[selected["page"]].rotation,
+                )
+            except TextFitError:
+                QMessageBox.information(
+                    self, "Text does not fit", "The resize was not applied. Use a larger rectangle, "
+                    "or double-click the text to change its text or font size."
+                )
+                return
+            except Exception as error:
+                QMessageBox.critical(self, "Cannot resize text", str(error))
+                return
+        stored = entry["rect"] if kind == "text" else entry
+        previous = pymupdf.Rect(stored)
+        old_image = entry["image"] if kind == "text" else None
+        stored.x0, stored.y0, stored.x1, stored.y1 = rect
+        try:
+            if kind == "text":
+                entry["image"] = image
+                self.refresh_preview()
+            else:
+                self.page_view.update()
+                self.refresh_edits()
+        except Exception as error:
+            stored.x0, stored.y0, stored.x1, stored.y1 = previous
+            if kind == "text":
+                entry["image"] = old_image
+            self.page_view.update()
+            QMessageBox.critical(self, "Cannot resize object", str(error))
 
     def resize_signature(self, entry, rect):
         selected = self.page_view.selected_objects
@@ -1555,6 +2247,75 @@ class VelumWindow(QMainWindow):
         self.scroll_area.verticalScrollBar().setValue(vertical)
         self.refresh_edits()
 
+    def toggle_output_preview(self, checked):
+        if not checked:
+            self.exit_output_preview()
+            return
+        if not self.require_document():
+            self.preview_button.setChecked(False)
+            return
+        try:
+            output = self.processed_document()
+        except Exception as error:
+            self.preview_button.setChecked(False)
+            QMessageBox.critical(self, "Cannot preview output", str(error))
+            return
+        docks = [self.edits_dock]
+        if hasattr(self, "pages_dock"):
+            docks.append(self.pages_dock)
+        self.preview_state = {
+            "page": self.page_number.value(), "zoom": self.zoom,
+            "tool": self.active_tool, "selected": self.page_view.selected_objects[:],
+            "scroll": (self.scroll_area.horizontalScrollBar().value(),
+                       self.scroll_area.verticalScrollBar().value()),
+            "docks": [(dock, not dock.isHidden()) for dock in docks],
+            "widgets": [(widget, widget.isEnabled()) for widget in self.editing_widgets],
+        }
+        self.output_document = output
+        self.update_history_actions()
+        self.page_view.output_preview = True
+        self.set_tool(None)
+        for widget, _ in self.preview_state["widgets"]:
+            widget.setEnabled(False)
+        for dock, _ in self.preview_state["docks"]:
+            dock.hide()
+            dock.toggleViewAction().setEnabled(False)
+        self.preview_button.setText("Exit Preview")
+        try:
+            self.show_page(self.page_number.value())
+        except Exception as error:
+            self.exit_output_preview()
+            QMessageBox.critical(self, "Cannot preview output", str(error))
+
+    def exit_output_preview(self):
+        if self.preview_state is None:
+            return
+        state = self.preview_state
+        self.preview_state = None
+        output = self.output_document
+        self.output_document = None
+        self.update_history_actions()
+        self.page_view.output_preview = False
+        self.zoom = state["zoom"]
+        self.page_number.blockSignals(True)
+        self.page_number.setValue(state["page"])
+        self.page_number.blockSignals(False)
+        for dock, visible in state["docks"]:
+            dock.toggleViewAction().setEnabled(True)
+            dock.setVisible(visible)
+        for widget, enabled in state["widgets"]:
+            widget.setEnabled(enabled)
+        self.show_page(state["page"])
+        self.set_tool(state["tool"])
+        self.page_view.set_selected_objects(state["selected"])
+        self.scroll_area.horizontalScrollBar().setValue(state["scroll"][0])
+        self.scroll_area.verticalScrollBar().setValue(state["scroll"][1])
+        self.preview_button.blockSignals(True)
+        self.preview_button.setChecked(False)
+        self.preview_button.setText("Preview Output")
+        self.preview_button.blockSignals(False)
+        output.close()
+
     def fill_form(self):
         if not self.require_document():
             return
@@ -1576,7 +2337,10 @@ class VelumWindow(QMainWindow):
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
             previous = self.form_values
-            self.form_values = self.form_values | dialog.values()
+            self.form_values = {
+                name: value for name, value in (self.form_values | dialog.values()).items()
+                if name not in self.original_form_values or value != self.original_form_values[name]
+            }
             try:
                 self.refresh_preview()
             except Exception:
@@ -1636,7 +2400,7 @@ class VelumWindow(QMainWindow):
 
     def save_pdf(self):
         if not self.require_document():
-            return
+            return False
         suggested = self.source_path.with_name(f"{self.source_path.stem}_edited.pdf")
         dialog = QFileDialog(self, "Save PDF")
         dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
@@ -1644,7 +2408,7 @@ class VelumWindow(QMainWindow):
         dialog.setDefaultSuffix("pdf")
         dialog.selectFile(str(suggested))
         if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
+            return False
         target = dialog.selectedFiles()[0]
         try:
             if self.is_source_path(target):
@@ -1653,8 +2417,11 @@ class VelumWindow(QMainWindow):
                 processed.save(target, incremental=False, garbage=4, deflate=True)
         except Exception as error:
             QMessageBox.critical(self, "Cannot save PDF", str(error))
-            return
+            return False
+        self.saved_state = self.edit_state()
+        self.update_dirty()
         QMessageBox.information(self, "PDF saved", f"Saved edited PDF to:\n{target}")
+        return True
 
     def print_pdf(self):
         if not self.require_document():
@@ -1736,6 +2503,7 @@ class VelumWindow(QMainWindow):
         total = self.document.page_count if has_document else 0
         self.previous_button.setEnabled(has_document and page > 1)
         self.next_button.setEnabled(has_document and page < total)
+        self.update_status()
 
     def previous_page(self):
         if self.document is not None:
@@ -1750,10 +2518,16 @@ class VelumWindow(QMainWindow):
     def change_zoom(self, factor):
         if self.document is None:
             return
-        self.zoom = min(4.0, max(0.5, self.zoom * factor))
+        self.zoom = min(10.0, max(0.01, self.zoom * factor))
         self.show_page(self.page_number.value())
 
     def closeEvent(self, event):
+        if not self.confirm_unsaved():
+            event.ignore()
+            return
+        self.thumbnail_timer.stop()
+        if self.output_document is not None:
+            self.output_document.close()
         if self.preview_document is not None:
             self.preview_document.close()
         if self.document is not None:
