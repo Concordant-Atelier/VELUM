@@ -1635,7 +1635,11 @@ class VelumWindow(QMainWindow):
         )
         if not path:
             return
+        self.load_pdf_path(path, confirm=False)
 
+    def load_pdf_path(self, path, confirm=True):
+        if confirm and not self.confirm_unsaved():
+            return
         try:
             document = pymupdf.open(path)
             if not document.is_pdf or document.needs_pass or document.page_count < 1:
@@ -1737,6 +1741,11 @@ class VelumWindow(QMainWindow):
             return
         filename, _ = QFileDialog.getOpenFileName(self, "Open VELUM Session", "", "VELUM sessions (*.velum)")
         if not filename:
+            return
+        self.load_session_path(filename, confirm=False)
+
+    def load_session_path(self, filename, confirm=True):
+        if confirm and not self.confirm_unsaved():
             return
         document = preview = None
         try:
@@ -2536,8 +2545,17 @@ class VelumWindow(QMainWindow):
 
 
 def main():
+    from .windows import configure_application
+
     app = QApplication(sys.argv)
-    app.setApplicationName("VELUM")
+    configure_application(app)
     window = VelumWindow()
     window.show()
+    arguments = app.arguments()[1:]
+    if arguments:
+        path = Path(arguments[0])
+        if path.suffix.lower() == ".velum":
+            QTimer.singleShot(0, lambda: window.load_session_path(path))
+        elif path.suffix.lower() == ".pdf":
+            QTimer.singleShot(0, lambda: window.load_pdf_path(path))
     sys.exit(app.exec())
