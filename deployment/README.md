@@ -1,12 +1,13 @@
-# VELUM Windows ARM64 release
+# VELUM Windows ARM64 and x64 beta releases
 
 The authoritative version is `pyproject.toml`. Packaging does not change the editor or its output-processing pipeline. `deployment/VELUM.py` calls the same `velum.app.main` used by source launches.
 
-Version 0.2.0 adds independent PDF/session tabs, document-local Undo/Redo, tab-close protection and multiple startup paths. Password-protected PDFs retain their passwords only in the owning tab's memory. Pages/Edits follow the active tab; switching clears object selection and exits Output Preview. `.velum` remains a single-document format and never stores passwords.
+Version 0.3.0 adds rich text, Quick Text, vector Highlight/Strikeout, rulers, mm geometry, guides, grid and cached vector-form snapping to the accepted independent tab/password workflow. `.velum` v2 stores rich formatting and markup; v1 still loads. Sessions never contain passwords, guides or grid preferences. Both release targets use the same frozen source commit.
 
 ## Prerequisites
 
-- Native Windows ARM64 Python 3.13, with the project installed in `.venv`.
+- ARM64: native Windows ARM64 Python 3.13, with the project installed in `.venv`.
+- x64: separate CPython 3.13 x64 and `.venv-x64`. Never replace or reuse the ARM64 environment. Use the same runtime/build package versions from `requirements-build.txt`; verify PE architecture before compiling. Python 3.13.9 is available from [the official release](https://www.python.org/downloads/release/python-3139/) for parity with the qualified ARM64 environment.
 - Visual Studio 2022 Build Tools: C++ Build Tools workload, MSVC ARM64 tools, and Windows 11 SDK. The qualified toolchain is MSVC 14.44.35207 / SDK 10.0.26100.0.
 - Inno Setup 6.7.3 (per-user installation supported). Its installer bootstrap runs under Windows compatibility support; the VELUM payload is native ARM64.
 
@@ -16,16 +17,26 @@ From the repository root in PowerShell:
 .\.venv\Scripts\python.exe -m pip install -r deployment\requirements-build.txt
 .\.venv\Scripts\python.exe -m pip install -e .
 .\.venv\Scripts\python.exe tools\make_icon.py
-.\.venv\Scripts\python.exe tools\build_windows.py --dry-run
-.\.venv\Scripts\python.exe tools\build_windows.py
-.\.venv\Scripts\python.exe tools\verify_release.py --exe dist\VELUM-arm64.dist\VELUM.exe
-.\.venv\Scripts\python.exe tools\package_windows.py
-.\tools\verify_installer.ps1 -Installer release\VELUM-0.2.0-Setup-windows-arm64.exe -Isolated
+.\.venv\Scripts\python.exe tools\build_windows.py --arch arm64 --dry-run
+.\.venv\Scripts\python.exe tools\build_windows.py --arch arm64
+.\.venv\Scripts\python.exe tools\audit_release.py dist\VELUM-arm64.dist --arch arm64
+.\.venv\Scripts\python.exe tools\verify_release.py --exe dist\VELUM-arm64.dist\VELUM.exe --arch arm64
+.\.venv\Scripts\python.exe tools\package_windows.py --arch arm64
+.\tools\verify_installer.ps1 -Installer release\VELUM-0.3.0-Setup-windows-arm64.exe -Arch arm64 -Isolated
+
+# After ARM64 verification, build the same frozen source with the x64 environment:
+.\.venv-x64\Scripts\python.exe -m pip install -r deployment\requirements-build.txt
+.\.venv-x64\Scripts\python.exe -m pip install -e .
+.\.venv-x64\Scripts\python.exe tools\build_windows.py --arch x64
+.\.venv-x64\Scripts\python.exe tools\audit_release.py dist\VELUM-x64.dist --arch x64
+.\.venv-x64\Scripts\python.exe tools\verify_release.py --exe dist\VELUM-x64.dist\VELUM.exe --arch x64
+.\.venv-x64\Scripts\python.exe tools\package_windows.py --arch x64
+.\tools\verify_installer.ps1 -Installer release\VELUM-0.3.0-Setup-windows-x64.exe -Arch x64 -Isolated
 ```
 
-`build_windows.py` discovers MSVC using `vswhere -products *`, checks native Python architecture, generates an ignored machine-local Qt deployment spec, and invokes `pyside6-deploy` with Nuitka 4.2.2 in standalone mode. It uses two compiler jobs, `--lto=no`, and MSVC `/Od` through Nuitka's supported `CCFLAGS` override. Both LTO and `/Ox` optimization of PyMuPDF's generated wrapper exceeded 52 GB of committed memory on the qualified 16 GB machine. This retains the release CRT and the prebuilt optimized Qt/MuPDF libraries; it disables optional optimization of generated wrapper code. It checks the resulting PE machine field for ARM64 (`0xAA64`). Qt platform/image/icon/style plugins and Windows runtime DLLs are included by Nuitka's PySide6 plugin. There is no one-file extraction, console window, or runtime Python installation requirement.
+`build_windows.py` reuses MSVC discovery through `vswhere -products *` and requires the Python executable PE architecture to match the target. It stages the existing entrypoint/spec under ignored `deployment/.generated/<arch>/`, keeping intermediate trees, compiler targets and `dist/VELUM-<arch>.dist` separate. It invokes `pyside6-deploy` with Nuitka 4.2.2 in standalone mode. Both architectures retain two compiler jobs, `--lto=no` and MSVC `/Od` through Nuitka's `CCFLAGS` override. LTO and `/Ox` previously exhausted compiler memory. The release CRT and prebuilt optimized Qt/MuPDF libraries stay unchanged. Final PE checks require ARM64 (`0xAA64`) or AMD64 (`0x8664`) as selected. The audit rejects runtime binaries from the other architecture. Qt plugins and Windows runtime DLLs are included by Nuitka's existing PySide6 plugin. No one-file extraction, console or Python installation is required.
 
-The build replaces only its fixed generated standalone output. Packaging refuses to replace an existing versioned release directory: inspect/archive the previous output first. `--iscc` can select an alternate Inno compiler location. Build output, generated specifications, logs and releases are ignored by Git.
+The build replaces only its fixed generated standalone output for the selected architecture. Packaging refuses to replace an existing versioned release directory. `--iscc` can select an alternate Inno compiler. The shared installer definition uses `arm64` or `x64compatible` as documented by [Inno Setup](https://jrsoftware.org/ishelp/topic_setup_architecturesallowed.htm); x64-compatible Windows includes supported x64 emulation on Windows ARM64. Distinct filenames and checksum-manifest entries are retained for both targets. Build output, environments, specifications, logs and releases are ignored.
 
 Qt's deployment configuration reader follows Python's locale encoding. The build sets `PYTHONUTF8=1` and writes final Unicode version resources with the pinned Nuitka resource writer, avoiding mangled punctuation in Windows Properties. Version values still come from `pyproject.toml`.
 
@@ -39,7 +50,9 @@ For an installed build, add `--shell-session` to `verify_release.py --exe <insta
 
 The installer uses HKCU and per-user application storage. Its optional `.velum` association passes a quoted path into the existing strict session loader. No PDF association or Windows UserChoice is changed. There are no recursive uninstall-delete rules. Source PDFs are never installation inputs.
 
-The supplied artwork is retained unchanged in `assets/velum_icon_source.png`; `make_icon.py` derives PNG/ICO files without a runtime Pillow requirement. Nuitka also includes Pillow if PyMuPDF imports its optional image helpers. Bundled third-party license notices remain applicable; this personal/internal release does not establish redistribution rights or trusted code-signing identity. Signing is not configured.
+The supplied artwork remains unchanged. Packages contain `THIRD-PARTY-NOTICES.txt`, the installed distributions' supplied license/notice files for PySide6/Shiboken, PyMuPDF and other bundled components, and the official GNU AGPL v3 text referenced by PyMuPDF's COPYING. The currently qualified Qt notices refer to commercial terms; no license entitlement or public redistribution clearance is inferred. Review applicable agreements before sharing beta artifacts. Signing is not configured; builds remain unsigned.
+
+Source acceptance includes synthetic rich formatting, lists/alignment, v1 migration/v2 round-trip, page markup, redaction ordering, all four rotations, ruler/scroll alignment, exact geometry/nudges, guides/grid exclusion, snap priority/cache and Quick Text. Run the suite with `QT_QPA_PLATFORM=windows` for installed-font/native-DPI verification; headless offscreen checks supplement it. `verify_form_geometry.py <pdf> --report <path>` can inspect an authorized real form read-only and verify vector snap targets and unchanged source SHA-256. Do not bundle that PDF or its screenshots.
 
 ## References
 

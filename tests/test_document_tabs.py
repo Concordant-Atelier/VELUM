@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from velum.app import (
     VelumWindow, render_choice_mark, render_text, session_state_data, source_fingerprint,
 )
+from velum.richtext import normalized_html
 
 
 class DocumentTabsTests(unittest.TestCase):
@@ -76,6 +77,7 @@ class DocumentTabsTests(unittest.TestCase):
         window.added_text[0] = [{
             "rect": rect, "text": "First line\nSecond line", "font_family": "Arial", "font_size": 12,
             "image": render_text("First line\nSecond line", "Arial", 12, rect, 0),
+            "html": normalized_html("First line\nSecond line", "Arial", 12),
         }]
         rect = pymupdf.Rect(50, 220, 90, 260)
         window.choice_marks[0] = [{"rect": rect, "style": "check", "size": 12,

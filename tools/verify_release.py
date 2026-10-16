@@ -22,6 +22,8 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from velum.app import VelumWindow, create_processed_document, session_state_data
 from velum.windows import configure_application
+from velum.richtext import normalized_html
+from build_windows import MACHINES, pe_machine
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,8 +60,13 @@ def fixtures(folder):
         "choice_marks": {"0": [{"rect": [50, 210, 80, 240], "style": "check", "size": 12}]},
         "signatures": {"0": [{"rect": [50, 260, 230, 320], "image": base64.b64encode(bytes(buffer.data())).decode("ascii")}]},
         "selections": {"0": [[45, 32, 270, 57]]},
+        "markups": {"0": [{"rect": [300, 200, 380, 225], "style": "highlight"},
+                            {"rect": [300, 250, 380, 265], "style": "strikeout"}]},
     }
-    payload = {"format": "VELUM", "version": 1, "source": {"path": str(pdf), "filename": pdf.name, "sha256": fingerprint(pdf)}, "page": 1, "state": state}
+    entry = state["added_text"]["0"][0]
+    entry["html"] = normalized_html(entry["text"], entry["font_family"], entry["font_size"],
+                                    '<p><b>First line</b></p><p><i>Second line</i></p>')
+    payload = {"format": "VELUM", "version": 2, "source": {"path": str(pdf), "filename": pdf.name, "sha256": fingerprint(pdf)}, "page": 1, "state": state}
     session = folder / "synthetic session.velum"
     session.write_text(json.dumps(payload), encoding="utf-8")
     return pdf, session, payload
@@ -110,7 +117,8 @@ def source_checks(app, folder, pdf, session, payload):
         assert len(errors) == 2 and window.edit_state() == baseline
     finally:
         QMessageBox.critical = original_critical
-    processed = create_processed_document(pdf, window.selections, window.form_values, window.added_text, window.choice_marks, window.signatures)
+    processed = create_processed_document(pdf, window.selections, window.form_values, window.added_text,
+                                          window.choice_marks, window.signatures, markups=window.markups)
     output = folder / "synthetic_edited.pdf"
     processed.save(output, garbage=4, deflate=True)
     processed.close()
@@ -234,6 +242,7 @@ try {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path)
+    parser.add_argument("--arch", choices=MACHINES)
     parser.add_argument("--shell-session", action="store_true", help="Also test an installed .velum shell association")
     parser.add_argument("--report", type=Path, default=ROOT / "build/verification.json")
     args = parser.parse_args()
@@ -249,6 +258,9 @@ def main():
         results["source_multiple_documents"] = launch_check([sys.executable, "-m", "velum"], [pdf, session], folder, sanitized=False)
         if args.exe:
             exe = args.exe.resolve()
+            arch = args.arch or next((name for name, machine in MACHINES.items() if pe_machine(exe) == machine), None)
+            assert arch is not None and pe_machine(exe) == MACHINES[arch], "Wrong executable architecture"
+            results["architecture"] = arch
             results["packaged_launches"] = [launch_check([str(exe)], argument, folder)
                                            for argument in (None, pdf, session, [pdf, session])]
             if args.shell_session:

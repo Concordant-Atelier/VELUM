@@ -9,10 +9,12 @@ from math import ceil, isfinite
 from pathlib import Path
 
 import pymupdf
+from .richtext import PlainPasteTextEdit, RichControls, normalized_html, text_document
+from .precision import PrecisionTools
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
-    QAbstractTextDocumentLayout, QColor, QFont, QImage, QPainter, QPainterPath, QPalette, QPen,
-    QIcon, QKeySequence, QPixmap, QTextDocument, QTextOption,
+    QAbstractTextDocumentLayout, QColor, QImage, QPainter, QPainterPath, QPalette, QPen,
+    QIcon, QKeySequence, QPixmap,
 )
 from PySide6.QtPrintSupport import QAbstractPrintDialog, QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
@@ -25,7 +27,6 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QDockWidget,
     QFileDialog,
-    QFontComboBox,
     QFormLayout,
     QInputDialog,
     QLabel,
@@ -84,7 +85,7 @@ def open_authenticated_pdf(path, password=None):
         raise
 
 
-def render_text(text, family, font_size, rect, rotation):
+def render_text(text, family, font_size, rect, rotation, rich_html=None):
     """Validate the chosen point size, then cache a transparent 300-DPI PNG."""
     dpi = 300
     width_points, height_points = rect.width, rect.height
@@ -102,18 +103,7 @@ def render_text(text, family, font_size, rect, rotation):
     available_width = width - 2 * padding
     available_height = height - 2 * padding
 
-    font = QFont(family)
-    font.setPointSizeF(font_size)
-    font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
-    document = QTextDocument()
-    # Point sizes are resolved against this image's 300-DPI paint device.
-    document.documentLayout().setPaintDevice(image)
-    document.setDocumentMargin(0)
-    document.setDefaultFont(font)
-    option = QTextOption()
-    option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-    document.setDefaultTextOption(option)
-    document.setPlainText(text)
+    document = text_document(text, family, font_size, rich_html, image)
     document.setTextWidth(max(1, available_width))
     size = document.size()  # Includes separate blocks for explicit newlines.
     bounds = QRectF(0, 0, document.idealWidth(), size.height())
@@ -152,32 +142,30 @@ def render_text(text, family, font_size, rect, rotation):
 
 
 class AddTextDialog(QDialog):
-    def __init__(self, family, font_size, rect, rotation, page_bounds, parent=None, text=""):
+    def __init__(self, family, font_size, rect, rotation, page_bounds, parent=None, text="",
+                 rich_html=None, quick_matrix=None):
         super().__init__(parent)
         self.pdf_rect = pymupdf.Rect(rect)
         self.page_rotation = rotation
         self.page_bounds = pymupdf.Rect(page_bounds)
         self.rendered_image = None
+        self.rich_html = rich_html
+        self.quick_matrix = quick_matrix
         self.setWindowTitle("Add Text")
-        self.resize(500, 300)
+        self.resize(900, 380)
         layout = QVBoxLayout(self)
-        form = QFormLayout()
-        self.font_family = QFontComboBox()
-        self.font_family.setCurrentFont(QFont(family))
-        form.addRow("Font family", self.font_family)
-        self.font_size = QDoubleSpinBox()
-        self.font_size.setDecimals(2)
-        self.font_size.setRange(4, max(144, font_size))
-        self.font_size.setSingleStep(0.5)
-        self.font_size.setSuffix(" pt")
-        self.font_size.setValue(font_size)
-        form.addRow("Font size", self.font_size)
-        layout.addLayout(form)
-        self.text_editor = QPlainTextEdit()
-        self.text_editor.setPlainText(text)
-        self.update_editor_font()
-        self.font_family.currentFontChanged.connect(self.update_editor_font)
-        self.font_size.valueChanged.connect(self.update_editor_font)
+        self.text_editor = PlainPasteTextEdit()
+        editor_palette = self.text_editor.palette()
+        editor_palette.setColor(QPalette.ColorGroup.All, QPalette.ColorRole.Base, QColor(255, 255, 255))
+        editor_palette.setColor(QPalette.ColorGroup.All, QPalette.ColorRole.Text, QColor(0, 0, 0))
+        self.text_editor.setPalette(editor_palette)
+        document = text_document(text, family, font_size, rich_html)
+        document.setParent(self.text_editor)
+        self.text_editor.setDocument(document)
+        self.formatting = RichControls(self.text_editor, family, font_size, self)
+        self.font_family = self.formatting.family
+        self.font_size = self.formatting.size
+        layout.addWidget(self.formatting)
         layout.addWidget(self.text_editor)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -188,9 +176,8 @@ class AddTextDialog(QDialog):
         self.text_editor.setFocus()
 
     def update_editor_font(self):
-        font = self.font_family.currentFont()
-        font.setPointSizeF(self.font_size.value())
-        self.text_editor.setFont(font)
+        self.formatting.set_family(self.font_family.currentFont())
+        self.formatting.set_size(self.font_size.value())
 
     def accept(self):
         text = self.text_editor.toPlainText()
@@ -200,8 +187,14 @@ class AddTextDialog(QDialog):
         family = self.font_family.currentFont().family()
         size = self.font_size.value()
         try:
+            self.rich_html = normalized_html(text, family, size, self.text_editor.toHtml())
+            if self.quick_matrix is not None:
+                self.pdf_rect = quick_text_rectangle(
+                    text, family, size, self.pdf_rect, self.page_bounds,
+                    self.quick_matrix, self.rich_html,
+                )
             self.rendered_image = render_text(
-                text, family, size, self.pdf_rect, self.page_rotation,
+                text, family, size, self.pdf_rect, self.page_rotation, self.rich_html,
             )
         except TextFitError as error:
             warning = QMessageBox(self)
@@ -260,10 +253,29 @@ class AddTextDialog(QDialog):
                 raise ValueError("The text cannot fit on the page. Edit the text or choose a smaller font size.")
             candidate = enlarged
             try:
-                image = render_text(text, family, size, candidate, self.page_rotation)
+                image = render_text(text, family, size, candidate, self.page_rotation, self.rich_html)
                 return candidate, image
             except TextFitError as next_error:
                 error = next_error
+
+
+def quick_text_rectangle(text, family, size, available, bounds, matrix, rich_html=None):
+    """Measure at output DPI; retain requested formatting and visible start position."""
+    dpi = 300
+    device = QImage(1, 1, QImage.Format.Format_ARGB32_Premultiplied)
+    device.setDotsPerMeterX(round(dpi / 0.0254))
+    device.setDotsPerMeterY(round(dpi / 0.0254))
+    document = text_document(text, family, size, rich_html, device)
+    document.setTextWidth(-1)
+    visible, page = available * matrix, bounds * matrix
+    width = min(max(6, (ceil(document.idealWidth()) + 6) * 72 / dpi), page.width)
+    left = min(visible.x0, page.x1 - width)
+    document.setTextWidth(max(1, ceil(width * dpi / 72) - 4))
+    height = (ceil(document.size().height()) + 6) * 72 / dpi
+    if height > page.height:
+        raise ValueError("The text cannot fit on this page at the chosen font size.")
+    top = max(page.y0, min(visible.y0, page.y1 - height))
+    return pymupdf.Rect(left, top, left + width, top + max(6, height)) * ~matrix
 
 
 def render_choice_mark(style, size, rect, rotation):
@@ -407,7 +419,7 @@ def apply_form_values(document, values):
 
 
 def create_processed_document(source_path, selections, form_values, added_text, choice_marks, signatures,
-                              password=None):
+                              password=None, markups=None):
     """Return a fresh processed document; the caller must close it."""
     document = open_authenticated_pdf(source_path, password)
     try:
@@ -418,6 +430,18 @@ def create_processed_document(source_path, selections, form_values, added_text, 
         # Only the output/preview copy is flattened; the original remains fillable.
         if document.is_form_pdf:
             document.bake(annots=False, widgets=True)
+
+        for page_index, entries in (markups or {}).items():
+            page = document[page_index]
+            for entry in entries:
+                rect = entry["rect"]
+                if entry["style"] == "highlight":
+                    page.draw_rect(rect, color=None, fill=(1, 1, 0), fill_opacity=0.30, overlay=True)
+                else:
+                    visible = rect * page.rotation_matrix
+                    first = pymupdf.Point(visible.x0, (visible.y0 + visible.y1) / 2) * page.derotation_matrix
+                    last = pymupdf.Point(visible.x1, (visible.y0 + visible.y1) / 2) * page.derotation_matrix
+                    page.draw_line(first, last, color=(0.15, 0.15, 0.15), width=0.8, overlay=True)
 
         for page_index, entries in added_text.items():
             page = document[page_index]
@@ -574,13 +598,13 @@ def clone_session_item(item):
     return {**item, "rect": pymupdf.Rect(item["rect"])}
 
 
-STATE_COLLECTIONS = ("added_text", "choice_marks", "signatures", "selections")
+STATE_COLLECTIONS = ("added_text", "choice_marks", "signatures", "selections", "markups")
 
 
 def snapshot_state(form_values, *collections):
     """Immutable editable state; cached image bytes can safely be shared."""
     pages_by_collection = []
-    for collection in collections:
+    for collection in (*collections, *({} for _ in range(len(STATE_COLLECTIONS) - len(collections)))):
         pages = []
         for page, entries in sorted(collection.items()):
             if not entries:
@@ -647,7 +671,7 @@ def session_state_data(state):
     return result
 
 
-def load_session_state(data, document):
+def load_session_state(data, document, version=1):
     """Validate semantic edits and regenerate caches before touching active work."""
     if not isinstance(data, dict):
         raise ValueError("Invalid editable state.")
@@ -663,7 +687,7 @@ def load_session_state(data, document):
             raise ValueError(f"Invalid value for form field {name}.")
     collections = []
     for name in STATE_COLLECTIONS:
-        pages = data.get(name)
+        pages = data.get(name, {} if name == "markups" and version == 1 else None)
         if not isinstance(pages, dict):
             raise ValueError(f"Invalid {name} collection.")
         collection = {}
@@ -699,13 +723,18 @@ def load_session_state(data, document):
                         or type(size) not in (int, float) or not isfinite(size) or not 4 <= size <= 1000
                     ):
                         raise ValueError("Invalid text or font settings.")
-                    entry.update(text=text, font_family=family, font_size=size,
-                                 image=render_text(text, family, size, rect, page.rotation))
+                    rich_html = normalized_html(text, family, size, item.get("html"))
+                    entry.update(text=text, font_family=family, font_size=size, html=rich_html,
+                                 image=render_text(text, family, size, rect, page.rotation, rich_html))
                 elif name == "choice_marks":
                     style, size = item.get("style"), item.get("size")
                     if style not in ("x", "check", "dot", "square") or type(size) is not int or not 4 <= size <= 72:
                         raise ValueError("Invalid choice mark settings.")
                     entry.update(style=style, size=size, image=render_choice_mark(style, size, rect, page.rotation))
+                elif name == "markups":
+                    if item.get("style") not in ("highlight", "strikeout"):
+                        raise ValueError("Invalid page markup style.")
+                    entry["style"] = item["style"]
                 else:
                     encoded = item.get("image")
                     if not isinstance(encoded, str):
@@ -744,6 +773,7 @@ class PageCanvas(QWidget):
         self.added_text = []
         self.choice_marks = []
         self.signatures = []
+        self.markups = []
         self.selected_objects = []
         self.double_click_selection = []
         self.reset_object_gesture()
@@ -755,7 +785,8 @@ class PageCanvas(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
-    def set_page(self, page, pixmap, zoom, selections, pixmap_origin, added_text, choice_marks, signatures):
+    def set_page(self, page, pixmap, zoom, selections, pixmap_origin, added_text, choice_marks, signatures,
+                 markups=None):
         self.page = page
         self.pixmap = pixmap
         self.zoom = zoom
@@ -764,8 +795,10 @@ class PageCanvas(QWidget):
         self.added_text = added_text
         self.choice_marks = choice_marks
         self.signatures = signatures
+        self.markups = markups or []
         collections = {
             "text": added_text, "mark": choice_marks, "signature": signatures, "redact": selections,
+            "markup": self.markups,
         }
         if any(
             selected["page"] != page.number
@@ -803,6 +836,8 @@ class PageCanvas(QWidget):
         self.update()
 
     def reset_object_gesture(self):
+        if hasattr(self, "precision"):
+            self.precision.snap_lines = []
         self.move_start = None
         self.move_press_position = None
         self.move_delta = (0, 0)
@@ -825,6 +860,8 @@ class PageCanvas(QWidget):
         painter.drawPixmap(0, 0, self.pixmap)
         if self.output_preview:
             return
+        if hasattr(self, "precision"):
+            self.precision.paint(painter)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(QPen(QColor(210, 30, 45), 2))
         painter.setBrush(QColor(210, 30, 45, 75))
@@ -854,6 +891,26 @@ class PageCanvas(QWidget):
     def mousePressEvent(self, event):
         if self.output_preview:
             return super().mousePressEvent(event)
+        precision = getattr(self, "precision", None)
+        if precision is not None and self.active_tool in (None, "edit"):
+            guide = precision.guide_hit(event.position())
+            if self.active_tool == "edit" and self._object_at(event.position()) is not None:
+                guide = None  # Visible objects/handles take precedence over a guide beneath them.
+            if guide is not None and event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+                if event.button() == Qt.MouseButton.RightButton:
+                    precision.guides()[guide[0]].pop(guide[1])
+                    self.update()
+                else:
+                    precision.active_guide = guide
+                event.accept()
+                return
+        if self.active_tool == "quick" and event.button() == Qt.MouseButton.LeftButton and self._inside_page(event.position()):
+            point = self._display_point_to_pdf(event.position())
+            if precision is not None:
+                point = precision.snap_point(point)
+            self.selection_callback("quick", point)
+            event.accept()
+            return
         if self.active_tool == "edit" and event.button() == Qt.MouseButton.LeftButton:
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
@@ -920,7 +977,7 @@ class PageCanvas(QWidget):
             and event.button() == Qt.MouseButton.LeftButton
             and self._inside_page(event.position())
         ):
-            self.drag_start = event.position()
+            self.drag_start = self._snapped_position(event.position())
             self.drag_end = self.drag_start
             self.update()
             event.accept()
@@ -928,6 +985,15 @@ class PageCanvas(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
+        precision = getattr(self, "precision", None)
+        if precision is not None:
+            visible = (self._display_point_to_pdf(event.position()) * self.page.rotation_matrix
+                       if self.page is not None and self._inside_page(event.position()) else None)
+            precision.cursor_position(visible)
+            if precision.active_guide is not None:
+                precision.move_guide(event.position(), False)
+                event.accept()
+                return
         if self.resize_original is not None:
             if (event.position() - self.resize_press_position).manhattanLength() >= 5:
                 self.resize_preview = self._resized_object_rect(event.position())
@@ -945,7 +1011,8 @@ class PageCanvas(QWidget):
             event.accept()
             return
         if self.drag_start is not None:
-            self.drag_end = self._clamp_to_page(event.position())
+            self.drag_end = (self._clamp_to_page(event.position()) if self.marquee_selection is not None
+                             else self._snapped_position(self._clamp_to_page(event.position())))
             self.update()
             event.accept()
             return
@@ -961,6 +1028,11 @@ class PageCanvas(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        precision = getattr(self, "precision", None)
+        if precision is not None and precision.active_guide is not None:
+            precision.move_guide(event.position(), True)
+            event.accept()
+            return
         if self.marquee_selection is not None and event.button() == Qt.MouseButton.LeftButton:
             start = self.drag_start
             end = self._clamp_to_page(event.position())
@@ -972,6 +1044,7 @@ class PageCanvas(QWidget):
                 for kind, entries in (
                     ("text", self.added_text), ("mark", self.choice_marks),
                     ("signature", self.signatures), ("redact", self.selections),
+                    ("markup", self.markups),
                 ):
                     for entry in entries:
                         rect = entry if kind == "redact" else entry["rect"]
@@ -1018,7 +1091,7 @@ class PageCanvas(QWidget):
             event.accept()
             return
         if self.drag_start is not None and event.button() == Qt.MouseButton.LeftButton:
-            end = self._clamp_to_page(event.position())
+            end = self._snapped_position(self._clamp_to_page(event.position()))
             start = self.drag_start
             self.drag_start = None
             self.drag_end = None
@@ -1033,10 +1106,27 @@ class PageCanvas(QWidget):
                 )
                 if rect.width > 0 and rect.height > 0:
                     self.selection_callback(self.active_tool, rect)
+            if precision is not None:
+                precision.snap_lines = []
             self.update()
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def leaveEvent(self, event):
+        if hasattr(self, "precision"):
+            self.precision.cursor_position(None)
+        super().leaveEvent(event)
+
+    def _snapped_position(self, position):
+        precision = getattr(self, "precision", None)
+        if precision is None:
+            return position
+        point = precision.snap_point(self._display_point_to_pdf(position),
+                                     {id(ref["item"]) for ref in self.selected_objects})
+        visible = point * self.page.rotation_matrix
+        return QPointF(visible.x * self.zoom - self.pixmap_origin[0],
+                       visible.y * self.zoom - self.pixmap_origin[1])
 
     def mouseDoubleClickEvent(self, event):
         if self.output_preview:
@@ -1084,11 +1174,11 @@ class PageCanvas(QWidget):
             and QApplication.focusWidget() is self
             and QApplication.activeModalWidget() is None
             and not (event.modifiers() & (
-                Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
-                | Qt.KeyboardModifier.MetaModifier
+                Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier
             ))
         ):
-            step = 5 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+            step = (0.25 if event.modifiers() & Qt.KeyboardModifier.ControlModifier else
+                    5 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1)
             dx, dy = directions[event.key()]
             self.reset_object_gesture()
             self.double_click_selection = []
@@ -1115,6 +1205,7 @@ class PageCanvas(QWidget):
         for kind, entries in (
             ("redact", self.selections), ("signature", self.signatures),
             ("mark", self.choice_marks), ("text", self.added_text),
+            ("markup", self.markups),
         ):
             for entry in reversed(entries):
                 rect = entry if kind == "redact" else entry["rect"]
@@ -1129,12 +1220,15 @@ class PageCanvas(QWidget):
             for ref in self.selected_objects
         ]
         bounds = self.page.rect * self.page.derotation_matrix
-        return clamp_selection_delta(rects, bounds, point.x - self.move_start.x, point.y - self.move_start.y)
+        dx, dy = clamp_selection_delta(rects, bounds, point.x - self.move_start.x, point.y - self.move_start.y)
+        if hasattr(self, "precision"):
+            dx, dy = self.precision.snap_move(rects, dx, dy, self.selected_objects)
+        return clamp_selection_delta(rects, bounds, dx, dy)
 
     def _resize_handles(self):
         if (
             self.active_tool != "edit" or len(self.selected_objects) != 1
-            or self.selected_objects[0]["type"] not in ("signature", "text", "redact")
+            or self.selected_objects[0]["type"] not in ("signature", "text", "redact", "markup")
             or self.page is None or self.output_preview
         ):
             return {}
@@ -1157,6 +1251,7 @@ class PageCanvas(QWidget):
         return None
 
     def _resized_object_rect(self, position):
+        position = self._snapped_position(position)
         if self.resize_aspect is not None:
             return self._resized_signature_rect(position)
         anchor = self.resize_anchor * self.page.rotation_matrix
@@ -1260,6 +1355,9 @@ class DocumentContext:
     added_text: dict = field(default_factory=dict)
     choice_marks: dict = field(default_factory=dict)
     signatures: dict = field(default_factory=dict)
+    markups: dict = field(default_factory=dict)
+    guides: dict = field(default_factory=dict)
+    vector_geometry: dict = field(default_factory=dict)
     signature_image: bytes | None = None
     preview_document: object = None
     output_document: object = None
@@ -1303,6 +1401,7 @@ class VelumWindow(QMainWindow):
     added_text = context_property("added_text")
     choice_marks = context_property("choice_marks")
     signatures = context_property("signatures")
+    markups = context_property("markups")
     signature_image = context_property("signature_image")
     preview_document = context_property("preview_document")
     output_document = context_property("output_document")
@@ -1312,7 +1411,7 @@ class VelumWindow(QMainWindow):
     history = context_property("history")
     history_index = context_property("history_index")
 
-    def __init__(self):
+    def __init__(self, settings=None):
         super().__init__()
         self.setWindowTitle("VELUM")
         self.resize(1000, 800)
@@ -1397,8 +1496,11 @@ class VelumWindow(QMainWindow):
         for tool, label in (
             ("edit", "Select / Edit"),
             ("text", "Add Text"),
+            ("quick", "Quick Text"),
             ("mark", "Mark Choice"),
             ("signature", "Insert Signature"),
+            ("highlight", "Highlight"),
+            ("strikeout", "Strikeout"),
             ("redact", "Select Redaction"),
         ):
             button = QPushButton(label)
@@ -1516,6 +1618,8 @@ class VelumWindow(QMainWindow):
         ):
             action = edit_menu.addAction(label, lambda checked=False, op=operation: self.clipboard_operation(op))
             self.editing_widgets.append(action)
+        self.precision = PrecisionTools(self, settings)
+        central_layout.addWidget(self.precision.frame)
         self.refresh_edits()
 
         self.previous_button.setEnabled(False)
@@ -1577,9 +1681,12 @@ class VelumWindow(QMainWindow):
         self.page_view.added_text = []
         self.page_view.choice_marks = []
         self.page_view.signatures = []
+        self.page_view.markups = []
         self.page_view.set_selected_objects([])
         self.page_view.setFixedSize(640, 480)
         self.page_view.update()
+        if hasattr(self, "precision"):
+            self.precision.page_changed()
 
     def close_tab(self, index=None):
         if not self.documents:
@@ -1608,6 +1715,7 @@ class VelumWindow(QMainWindow):
             collections = (
                 ("text", self.added_text), ("mark", self.choice_marks),
                 ("signature", self.signatures), ("redact", self.selections),
+                ("markup", self.markups),
             )
             symbols = {"x": "X", "check": "✓", "dot": "●", "square": "■"}
             pages = sorted({page for _, collection in collections for page, entries in collection.items() if entries})
@@ -1621,6 +1729,8 @@ class VelumWindow(QMainWindow):
                             label = "Added Text — " + (summary[:60] + "…" if len(summary) > 60 else summary)
                         elif kind == "mark":
                             label = "Mark Choice — " + symbols[entry["style"]]
+                        elif kind == "markup":
+                            label = "Highlight" if entry["style"] == "highlight" else "Strikeout"
                         else:
                             label = "Signature" if kind == "signature" else "Redaction"
                         row = QTreeWidgetItem(group, [label])
@@ -1707,13 +1817,16 @@ class VelumWindow(QMainWindow):
             self.tabs.setTabText(index, path.name + (" *" if context.dirty else ""))
             self.tabs.setTabToolTip(index, str(context.source_path))
         self.update_status()
+        if hasattr(self, "precision"):
+            self.precision.refresh()
 
     def update_status(self, selected=None):
         total = self.document.page_count if self.document is not None else 0
         page = self.page_number.value() if total else 0
         count = len(self.page_view.selected_objects)
         prefix = "Output preview | " if self.output_document is not None else ""
-        self.statusBar().showMessage(f"{prefix}Page {page} / {total} | {self.zoom:.0%} | {count} selected")
+        cursor = self.precision.cursor_text() if hasattr(self, "precision") else ""
+        self.statusBar().showMessage(f"{prefix}Page {page} / {total} | {self.zoom:.0%} | {count} selected{cursor}")
 
     def escape_editor(self):
         if self.output_document is not None:
@@ -1891,7 +2004,7 @@ class VelumWindow(QMainWindow):
             if fingerprint != self.source_hash:
                 raise ValueError("The source PDF has changed on disk. The session was not saved.")
             payload = {
-                "format": "VELUM", "version": 1,
+                "format": "VELUM", "version": 2,
                 "source": {"path": str(self.source_path), "filename": self.source_path.name,
                            "sha256": fingerprint},
                 "page": self.page_number.value(), "state": session_state_data(self.edit_state()),
@@ -1930,9 +2043,9 @@ class VelumWindow(QMainWindow):
             payload = json.loads(session_path.read_text(encoding="utf-8"))
             if (
                 not isinstance(payload, dict) or payload.get("format") != "VELUM"
-                or type(payload.get("version")) is not int or payload["version"] != 1
+                or type(payload.get("version")) is not int or payload["version"] not in (1, 2)
             ):
-                raise ValueError("This is not a supported VELUM version 1 session.")
+                raise ValueError("This is not a supported VELUM session version.")
             source = payload.get("source")
             if not isinstance(source, dict) or not isinstance(source.get("path"), str) or not source["path"]:
                 raise ValueError("The session has no valid source PDF path.")
@@ -1956,11 +2069,11 @@ class VelumWindow(QMainWindow):
             if opened is None:
                 return
             document, password = opened
-            state = load_session_state(payload.get("state"), document)
+            state = load_session_state(payload.get("state"), document, payload["version"])
             values = state_values(state)
             preview = create_processed_document(
                 path, {}, values["form_values"], values["added_text"], values["choice_marks"],
-                values["signatures"], password=password,
+                values["signatures"], password=password, markups=values["markups"],
             )
             page = payload.get("page", 1)
             if type(page) is not int or not 1 <= page <= document.page_count:
@@ -2048,7 +2161,9 @@ class VelumWindow(QMainWindow):
             self.added_text.get(page_number - 1, []),
             self.choice_marks.get(page_number - 1, []),
             self.signatures.get(page_number - 1, []),
+            self.markups.get(page_number - 1, []),
         )
+        self.precision.page_changed()
         self.update_navigation()
 
         self.pages_list.blockSignals(True)
@@ -2102,11 +2217,21 @@ class VelumWindow(QMainWindow):
             self.add_selection(rect)
             return
         page_index = self.page_number.value() - 1
-        if tool == "text":
+        if tool == "quick":
+            page = self.document[page_index]
+            visible = rect * page.rotation_matrix
+            x = min(max(visible.x, 0), page.rect.width - 1)
+            y = min(max(visible.y, 0), page.rect.height - 1)
+            rect = pymupdf.Rect(x, y, page.rect.x1, page.rect.y1) * page.derotation_matrix
+        if tool in ("highlight", "strikeout"):
+            entries = self.markups.setdefault(page_index, [])
+            entry = {"rect": pymupdf.Rect(rect), "style": tool}
+        elif tool in ("text", "quick"):
             dialog = AddTextDialog(
                 self.last_font_family, self.last_font_size, rect,
                 self.document[page_index].rotation,
                 self.document[page_index].rect * self.document[page_index].derotation_matrix, self,
+                quick_matrix=self.document[page_index].rotation_matrix if tool == "quick" else None,
             )
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return
@@ -2118,7 +2243,7 @@ class VelumWindow(QMainWindow):
             entries = self.added_text.setdefault(page_index, [])
             entry = {
                 "rect": dialog.pdf_rect, "text": text, "font_family": family,
-                "font_size": font_size, "image": dialog.rendered_image,
+                "font_size": font_size, "html": dialog.rich_html, "image": dialog.rendered_image,
             }
         elif tool == "mark":
             dialog = MarkChoiceDialog(
@@ -2183,12 +2308,13 @@ class VelumWindow(QMainWindow):
                 if ref["rotation"] != page.rotation:
                     if ref["type"] == "text":
                         entry["image"] = render_text(
-                            entry["text"], entry["font_family"], entry["font_size"], rect, page.rotation
+                            entry["text"], entry["font_family"], entry["font_size"], rect, page.rotation,
+                            entry.get("html"),
                         )
                     elif ref["type"] == "mark":
                         entry["image"] = render_choice_mark(entry["style"], entry["size"], rect, page.rotation)
             collections = {"text": self.added_text, "signature": self.signatures,
-                           "mark": self.choice_marks, "redact": self.selections}
+                           "mark": self.choice_marks, "redact": self.selections, "markup": self.markups}
             for ref in copies:
                 collections[ref["type"]].setdefault(page_index, []).append(ref["item"])
             try:
@@ -2211,7 +2337,7 @@ class VelumWindow(QMainWindow):
             return
         entry = selected["item"]
         kind = selected["type"]
-        collection = self.added_text if kind == "text" else self.selections
+        collection = self.added_text if kind == "text" else self.markups if kind == "markup" else self.selections
         if not any(item is entry for item in collection.get(selected["page"], [])):
             return
         image = None
@@ -2220,6 +2346,7 @@ class VelumWindow(QMainWindow):
                 image = render_text(
                     entry["text"], entry["font_family"], entry["font_size"], rect,
                     self.document[selected["page"]].rotation,
+                    entry.get("html"),
                 )
             except TextFitError:
                 QMessageBox.information(
@@ -2230,13 +2357,14 @@ class VelumWindow(QMainWindow):
             except Exception as error:
                 QMessageBox.critical(self, "Cannot resize text", str(error))
                 return
-        stored = entry["rect"] if kind == "text" else entry
+        stored = entry if kind == "redact" else entry["rect"]
         previous = pymupdf.Rect(stored)
         old_image = entry["image"] if kind == "text" else None
         stored.x0, stored.y0, stored.x1, stored.y1 = rect
         try:
-            if kind == "text":
-                entry["image"] = image
+            if kind != "redact":
+                if kind == "text":
+                    entry["image"] = image
                 self.refresh_preview()
             else:
                 self.page_view.update()
@@ -2266,6 +2394,26 @@ class VelumWindow(QMainWindow):
             self.page_view.update()
             QMessageBox.critical(self, "Cannot resize signature", str(error))
 
+    def change_object_geometry(self, selected, rect):
+        """Single-object precision edits use the same validated state and preview path."""
+        self.set_tool("edit")
+        kind, entry = selected["type"], selected["item"]
+        if kind in ("text", "redact", "markup"):
+            self.resize_object(selected, rect)
+        elif kind == "signature":
+            self.resize_signature(entry, rect)
+        else:
+            previous = pymupdf.Rect(entry["rect"])
+            image = entry["image"]
+            try:
+                entry["image"] = render_choice_mark(entry["style"], entry["size"], rect,
+                                                      self.document[selected["page"]].rotation)
+                entry["rect"] = rect
+                self.refresh_preview()
+            except Exception as error:
+                entry["rect"], entry["image"] = previous, image
+                QMessageBox.warning(self, "Cannot resize mark", str(error))
+
     def nudge_selected(self, dx, dy):
         selected = self.page_view.selected_objects[:]
         if self.active_tool != "edit" or not selected or self.document is None:
@@ -2274,6 +2422,7 @@ class VelumWindow(QMainWindow):
         collections = {
             "text": self.added_text, "mark": self.choice_marks,
             "signature": self.signatures, "redact": self.selections,
+            "markup": self.markups,
         }
         if any(
             entry["page"] != page_index
@@ -2345,7 +2494,7 @@ class VelumWindow(QMainWindow):
             self.document[self.page_number.value() - 1].rotation,
             self.document[self.page_number.value() - 1].rect
             * self.document[self.page_number.value() - 1].derotation_matrix,
-            self, text=entry["text"],
+            self, text=entry["text"], rich_html=entry.get("html"),
         )
         dialog.setWindowTitle("Edit Added Text")
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -2357,6 +2506,7 @@ class VelumWindow(QMainWindow):
         entry.update(
             rect=dialog.pdf_rect, text=text, font_family=family,
             font_size=font_size, image=dialog.rendered_image,
+            html=dialog.rich_html,
         )
         try:
             self.refresh_preview()
@@ -2375,6 +2525,7 @@ class VelumWindow(QMainWindow):
         collections = {
             "text": self.added_text, "mark": self.choice_marks,
             "signature": self.signatures, "redact": self.selections,
+            "markup": self.markups,
         }
         if any(
             entry["page"] != page_index
@@ -2413,6 +2564,7 @@ class VelumWindow(QMainWindow):
             self.source_path, self.selections if redact else {},
             self.form_values, self.added_text, self.choice_marks, self.signatures,
             password=self.source_password,
+            markups=self.markups,
         )
         if document.page_count != self.document.page_count:
             document.close()

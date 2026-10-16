@@ -1,8 +1,8 @@
-param([Parameter(Mandatory=$true)][string]$Installer, [switch]$Isolated)
+param([Parameter(Mandatory=$true)][string]$Installer, [switch]$Isolated, [ValidateSet('arm64','x64')][string]$Arch='arm64')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $installerPath = (Resolve-Path -LiteralPath $Installer).Path
-$target = Join-Path $root 'build\installer-verification'
+$target = Join-Path $root "build\installer-verification-$Arch"
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D6D88B86-7EA2-4B2D-B774-8899D542ACD1}_is1'
 $sessionClass = 'ConcordantAtelier.VELUM.Session'
 $group = 'VELUM'
@@ -13,24 +13,25 @@ $originalDefault = if (Test-Path -LiteralPath $extensionKey) { (Get-Item -Litera
 if ($Isolated) {
     # Same payload/definition with a test-only AppId, group and ProgID. Never
     # replace the normal install or the user's default .velum association.
-    $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B57F1F5D-C846-487E-9B7A-495FCD674F43}_is1'
-    $sessionClass = 'ConcordantAtelier.VELUM.Verification.Session'
-    $group = 'VELUM Verification'
+    $testId = if ($Arch -eq 'arm64') { '{B57F1F5D-C846-487E-9B7A-495FCD674F43}' } else { '{064EF7BA-9BB4-443F-A840-F7E9AD029B51}' }
+    $uninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${testId}_is1"
+    $sessionClass = "ConcordantAtelier.VELUM.Verification.$Arch.Session"
+    $group = "VELUM Verification $Arch"
     $version = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'pyproject.toml')), '(?m)^version = "([^"]+)"').Groups[1].Value
     if (!$version) { throw 'Project version was not found.' }
-    $payload = Join-Path $root "release\VELUM-$version-windows-arm64"
+    $payload = Join-Path $root "release\VELUM-$version-windows-$Arch"
     if (!(Test-Path -LiteralPath (Join-Path $payload 'VELUM.exe'))) { throw 'Versioned portable payload is missing.' }
-    $setupFolder = Join-Path $root 'build\installer-verification-setup'
+    $setupFolder = Join-Path $root "build\installer-verification-setup-$Arch"
     New-Item -ItemType Directory -Path $setupFolder -Force | Out-Null
     $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
-    & $compiler '/DVerificationInstall=1' "/DAppVersion=$version" "/DReleaseDir=$payload" "/DOutputDir=$setupFolder" (Join-Path $root 'deployment\velum.iss')
+    & $compiler '/DVerificationInstall=1' "/DAppArch=$Arch" "/DAppVersion=$version" "/DReleaseDir=$payload" "/DOutputDir=$setupFolder" (Join-Path $root 'deployment\velum.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Isolated installer compilation failed.' }
-    $installerPath = Join-Path $setupFolder "VELUM-$version-Setup-windows-arm64-Verification.exe"
+    $installerPath = Join-Path $setupFolder "VELUM-$version-Setup-windows-$Arch-Verification.exe"
 }
 if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $uninstallKey) -or (Test-Path "HKCU:\Software\Classes\$sessionClass") -or (!$Isolated -and (Test-Path -LiteralPath $extensionKey))) {
     throw 'An existing VELUM install/association or test directory must be inspected before this isolated test.'
 }
-$log = Join-Path $root 'build\installer-test.log'
+$log = Join-Path $root "build\installer-test-$Arch.log"
 $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$target`"", '/TASKS="sessionassociation"', "/LOG=`"$log`"")
 $install = Start-Process -FilePath $installerPath -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
 if ($install.ExitCode -ne 0) { throw "Installer exit code: $($install.ExitCode)" }
@@ -44,9 +45,10 @@ try {
     if ($shortcut.TargetPath -ne $exe) { throw 'Shortcut points to the wrong executable.' }
     $association = (Get-Item "HKCU:\Software\Classes\$sessionClass\shell\open\command").GetValue('')
     if ($association -ne "`"$exe`" `"%1`"") { throw 'Incorrect session association command.' }
-    $checks = @((Join-Path $root 'tools\verify_release.py'), '--exe', $exe, '--report', (Join-Path $root 'build\installed-verification.json'))
+    $checks = @((Join-Path $root 'tools\verify_release.py'), '--exe', $exe, '--arch', $Arch, '--report', (Join-Path $root "build\installed-verification-$Arch.json"))
     if (!$Isolated) { $checks += '--shell-session' }
-    & (Join-Path $root '.venv\Scripts\python.exe') @checks
+    $environmentName = if ($Arch -eq 'arm64') { '.venv' } else { '.venv-x64' }
+    & (Join-Path $root "$environmentName\Scripts\python.exe") @checks
     if ($LASTEXITCODE -ne 0) { throw 'Installed application verification failed.' }
     # These are synthetic user-file sentinels, never personal documents.
     Set-Content -LiteralPath (Join-Path $target 'user-created.pdf') -Value 'Synthetic uninstall preservation sentinel'
@@ -54,7 +56,7 @@ try {
     $verified = $true
 } finally {
     if (Test-Path -LiteralPath $uninstaller) {
-        $uninstallLog = Join-Path $root 'build\uninstaller-test.log'
+        $uninstallLog = Join-Path $root "build\uninstaller-test-$Arch.log"
         $uninstall = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$uninstallLog`"") -WindowStyle Hidden -Wait -PassThru
         if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exit code: $($uninstall.ExitCode)" }
     }
@@ -74,5 +76,5 @@ foreach ($name in @('user-created.pdf', 'user-created.velum')) {
 # Non-recursive removal succeeds only if no unexpected contents remain.
 if (Get-ChildItem -LiteralPath $target -Force) { throw 'Unexpected contents remain in the isolated install directory.' }
 Remove-Item -LiteralPath $target
-@{install='passed'; launch='passed'; shortcut='passed'; registered_session_command='passed'; default_association_preserved=[bool]$Isolated; uninstall='passed'; user_files_preserved=$true; isolated=[bool]$Isolated} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'build\installer-verification.json')
+@{architecture=$Arch; install='passed'; launch='passed'; shortcut='passed'; registered_session_command='passed'; default_association_preserved=[bool]$Isolated; uninstall='passed'; user_files_preserved=$true; isolated=[bool]$Isolated} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root "build\installer-verification-$Arch.json")
 Write-Output 'Install, shortcut, registered session command, sanitized launches, uninstall and user-file preservation passed.'

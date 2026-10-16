@@ -8,10 +8,24 @@
 #ifndef OutputDir
   #error OutputDir is required
 #endif
+#ifndef AppArch
+  #define AppArch "arm64"
+#endif
+#if AppArch == "arm64"
+  #define AllowedArch "arm64"
+#elif AppArch == "x64"
+  #define AllowedArch "x64compatible"
+#else
+  #error Unsupported AppArch
+#endif
 #ifdef VerificationInstall
-  #define VelumId "{{B57F1F5D-C846-487E-9B7A-495FCD674F43}"
-  #define VelumGroup "VELUM Verification"
-  #define SessionClass "ConcordantAtelier.VELUM.Verification.Session"
+  #if AppArch == "arm64"
+    #define VelumId "{{B57F1F5D-C846-487E-9B7A-495FCD674F43}"
+  #else
+    #define VelumId "{{064EF7BA-9BB4-443F-A840-F7E9AD029B51}"
+  #endif
+  #define VelumGroup "VELUM Verification " + AppArch
+  #define SessionClass "ConcordantAtelier.VELUM.Verification." + AppArch + ".Session"
   #define SetupSuffix "-Verification"
 #else
   #define VelumId "{{D6D88B86-7EA2-4B2D-B774-8899D542ACD1}"
@@ -29,10 +43,10 @@ AppComments=VELUM — The Veiled Page — Redaction, Proof & Print
 DefaultDirName={localappdata}\Programs\VELUM
 DefaultGroupName={#VelumGroup}
 PrivilegesRequired=lowest
-ArchitecturesAllowed=arm64
-ArchitecturesInstallIn64BitMode=arm64
+ArchitecturesAllowed={#AllowedArch}
+ArchitecturesInstallIn64BitMode={#AllowedArch}
 OutputDir={#OutputDir}
-OutputBaseFilename=VELUM-{#AppVersion}-Setup-windows-arm64{#SetupSuffix}
+OutputBaseFilename=VELUM-{#AppVersion}-Setup-windows-{#AppArch}{#SetupSuffix}
 SetupIconFile=..\assets\velum.ico
 UninstallDisplayIcon={app}\VELUM.exe
 Compression=lzma2

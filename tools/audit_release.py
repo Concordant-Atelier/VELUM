@@ -9,26 +9,31 @@ import tomllib
 
 import pefile
 
-from build_windows import DESCRIPTION, ROOT
+from build_windows import DESCRIPTION, ROOT, MACHINES, pe_machine
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--arch", choices=MACHINES)
     args = parser.parse_args()
     folder = args.directory.resolve()
+    arch = args.arch or next((name for name, machine in MACHINES.items() if pe_machine(folder / "VELUM.exe") == machine), None)
+    if arch is None:
+        raise RuntimeError("Unknown executable architecture")
     files = [path for path in folder.rglob("*") if path.is_file()]
     machines = Counter()
     for path in files:
         assert path.suffix.lower() not in (".pdf", ".velum", ".py", ".pyc", ".pdb", ".obj"), path
-        assert not {".venv", ".git", "__pycache__"}.intersection(path.relative_to(folder).parts), path
+        assert not {".venv", ".venv-x64", ".git", "__pycache__"}.intersection(path.relative_to(folder).parts), path
         if path.suffix.lower() in (".exe", ".dll", ".pyd"):
             with pefile.PE(str(path), fast_load=True) as pe:
                 machines[hex(pe.FILE_HEADER.Machine)] += 1
                 # ARM64EC/ARM64X system runtime DLLs are compatible with native ARM64.
-                assert pe.FILE_HEADER.Machine in (0xAA64, 0xA641, 0xA64E), (path, hex(pe.FILE_HEADER.Machine))
+                allowed = (0xAA64, 0xA641, 0xA64E) if arch == "arm64" else (0x8664,)
+                assert pe.FILE_HEADER.Machine in allowed, (path, hex(pe.FILE_HEADER.Machine))
     with pefile.PE(str(folder / "VELUM.exe")) as pe:
-        assert pe.FILE_HEADER.Machine == 0xAA64
+        assert pe.FILE_HEADER.Machine == MACHINES[arch]
         assert pe.OPTIONAL_HEADER.Subsystem == 2, "Executable must use the Windows GUI subsystem"
         resources = [entry.id for entry in pe.DIRECTORY_ENTRY_RESOURCE.entries]
         assert 3 in resources and 14 in resources and 16 in resources, "Missing icon/version resources"
@@ -61,11 +66,11 @@ def main():
     for name in ("qwindows.dll", "qjpeg.dll", "qico.dll", "Qt6PrintSupport.dll", "python313.dll", "_mupdf.pyd"):
         assert any(path.name.lower() == name.lower() for path in files), f"Missing runtime component: {name}"
     assert (folder / "velum/assets/velum.ico").read_bytes() == artwork
-    result = {"files": len(files), "bytes": sum(path.stat().st_size for path in files),
+    result = {"architecture": arch, "files": len(files), "bytes": sum(path.stat().st_size for path in files),
               "pe_machines": dict(machines), "gui_subsystem": True, "metadata": strings,
               "icon_and_required_plugins": True, "no_source_or_personal_documents": True,
               "executable_sha256": hashlib.sha256((folder / "VELUM.exe").read_bytes()).hexdigest()}
-    (ROOT / "build/release-audit.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    (ROOT / f"build/release-audit-{arch}.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
 
 

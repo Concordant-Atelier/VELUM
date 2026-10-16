@@ -1,4 +1,4 @@
-"""Native ARM64 standalone build using Qt's pyside6-deploy wrapper."""
+"""Architecture-qualified Windows standalone build using Qt's deployment wrapper."""
 import argparse
 import configparser
 import os
@@ -15,6 +15,7 @@ import PySide6
 
 ROOT = Path(__file__).resolve().parents[1]
 DESCRIPTION = "VELUM — The Veiled Page — Redaction, Proof & Print"
+MACHINES = {"arm64": 0xAA64, "x64": 0x8664}
 
 
 def apply_metadata(exe, numeric_version):
@@ -45,22 +46,30 @@ def pe_machine(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--arch", choices=MACHINES)
     args = parser.parse_args()
-    if sys.platform != "win32" or platform.machine().lower() != "arm64" or pe_machine(sys.executable) != 0xAA64:
-        raise SystemExit("Build requires native Windows ARM64 Python.")
+    if sys.platform != "win32":
+        raise SystemExit("Build requires Windows Python.")
+    detected = next((arch for arch, machine in MACHINES.items() if pe_machine(sys.executable) == machine), None)
+    arch = args.arch or detected
+    if arch is None or detected != arch:
+        raise SystemExit("The Python executable architecture must match --arch.")
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
     parts = version.split(".")
     if len(parts) > 4 or not all(p.isdecimal() and int(p) <= 65535 for p in parts):
         raise SystemExit("Project version needs explicit Windows numeric normalization.")
     numeric_version = ".".join(parts + ["0"] * (4 - len(parts)))
     vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    component = "ARM64" if arch == "arm64" else "x86.x64"
     vsroot = subprocess.check_output([str(vswhere), "-latest", "-products", "*", "-requires",
-                                     "Microsoft.VisualStudio.Component.VC.Tools.ARM64", "-property", "installationPath"], text=True).strip()
+                                     f"Microsoft.VisualStudio.Component.VC.Tools.{component}", "-property", "installationPath"], text=True).strip()
     if not vsroot:
-        raise SystemExit("Install Visual Studio Build Tools with MSVC ARM64 tools and a Windows SDK.")
-    compilers = sorted((Path(vsroot) / "VC/Tools/MSVC").glob("*/bin/Hostarm64/arm64"))
+        raise SystemExit(f"Install Visual Studio Build Tools with MSVC {arch} tools and a Windows SDK.")
+    compilers = sorted((Path(vsroot) / "VC/Tools/MSVC").glob(f"*/bin/Hostarm64/{arch}"))
     if not compilers:
-        raise SystemExit("Native Hostarm64/arm64 compiler not found.")
+        compilers = sorted((Path(vsroot) / "VC/Tools/MSVC").glob(f"*/bin/Hostx64/{arch}"))
+    if not compilers:
+        raise SystemExit(f"MSVC compiler targeting {arch} was not found.")
     env = os.environ.copy()
     env["PATH"] = str(compilers[-1]) + os.pathsep + env["PATH"]
     env["PYTHONPATH"] = str(ROOT / "src")
@@ -71,13 +80,16 @@ def main():
     env["CCFLAGS"] = (env.get("CCFLAGS", "") + " /Od").strip()
     config = configparser.ConfigParser(interpolation=None)
     config.read(Path(PySide6.__file__).parent / "scripts/deploy_lib/default.spec", encoding="utf-8")
-    generated = ROOT / "deployment/.generated"
-    generated.mkdir(exist_ok=True)
+    generated = ROOT / "deployment/.generated" / arch
+    generated.mkdir(parents=True, exist_ok=True)
+    # Qt deploy builds beside its entrypoint; isolate both intermediate trees.
+    entrypoint = generated / "VELUM.py"
+    shutil.copy2(ROOT / "deployment/VELUM.py", entrypoint)
     (ROOT / "build").mkdir(exist_ok=True)
     (ROOT / "dist").mkdir(exist_ok=True)
     for key, value in {
-        "title": "VELUM-arm64", "project_dir": ROOT.as_posix(),
-        "input_file": (ROOT / "deployment/VELUM.py").as_posix(),
+        "title": f"VELUM-{arch}", "project_dir": ROOT.as_posix(),
+        "input_file": entrypoint.as_posix(),
         "exec_directory": (ROOT / "dist").as_posix(), "project_file": "",
         "icon": (ROOT / "assets/velum.ico").as_posix(),
     }.items():
@@ -94,12 +106,12 @@ def main():
         f"--file-version={numeric_version}", f"--product-version={numeric_version}",
         "--include-package=pymupdf",
         f"--include-data-files={(ROOT / 'assets/velum.ico').as_posix()}=velum/assets/velum.ico",
-        f"--report={(ROOT / 'build/compilation-report.xml').as_posix()}",
+        f"--report={(ROOT / f'build/compilation-report-{arch}.xml').as_posix()}",
     ])
     spec = generated / "pysidedeploy.spec"
     with spec.open("w", encoding="utf-8") as stream:
         config.write(stream)
-    output = ROOT / "dist/VELUM-arm64.dist"
+    output = ROOT / f"dist/VELUM-{arch}.dist"
     if output.exists() and not args.dry_run:
         # Only this fixed, generated directory can be removed. Never clean the venv or source.
         if output.resolve().parent != (ROOT / "dist").resolve() or output.is_symlink():
@@ -113,9 +125,9 @@ def main():
     if not args.dry_run:
         exe = output / "VELUM.exe"
         apply_metadata(exe, numeric_version)
-        if pe_machine(exe) != 0xAA64:
-            raise RuntimeError("Release executable is not ARM64")
-        print(f"Verified ARM64 standalone: {exe}")
+        if pe_machine(exe) != MACHINES[arch]:
+            raise RuntimeError(f"Release executable does not match {arch}")
+        print(f"Verified {arch} standalone: {exe}")
 
 
 if __name__ == "__main__":
