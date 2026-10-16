@@ -93,7 +93,7 @@ class RestrictedPrintTests(unittest.TestCase):
         window.refresh_preview()
 
     def test_permission_quality_owner_and_passwordless_restriction(self):
-        for name, expected in (("hq",300),("low",150),("no_open_password",150)):
+        for name, expected in (("hq",600),("low",150),("no_open_password",150)):
             with open_authenticated_pdf(self.files[name], None if name=='no_open_password' else PASSWORD) as doc:
                 self.assertFalse(can_modify(doc))
                 self.assertEqual(print_dpi(doc,600),expected)

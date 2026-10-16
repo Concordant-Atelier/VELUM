@@ -13,8 +13,9 @@ def can_modify(document):
 def print_dpi(document, requested=300):
     if not document.permissions & pymupdf.PDF_PERM_PRINT:
         raise PermissionError("This PDF does not permit printing.")
-    ceiling = 300 if document.permissions & pymupdf.PDF_PERM_PRINT_HQ else 150
-    return max(1, min(ceiling, int(requested)))
+    if document.permissions & pymupdf.PDF_PERM_PRINT_HQ:
+        return max(300, min(600, int(requested)))
+    return max(1, min(150, int(requested)))
 
 
 class RasterOutputPreview:
@@ -24,16 +25,57 @@ class RasterOutputPreview:
 
 
 def source_page_size(printer, page):
-    """Use the visible source size/orientation, including mixed-size documents."""
+    """Best-effort paper negotiation; False means fit raster to selected paper.
+
+    A driver's boolean result is not reliable evidence that equivalent paper is
+    unavailable. Inspect dimensions with tolerance, never supported-size identity.
+    """
     width, height = page.rect.width, page.rect.height
-    size = QPageSize(QSizeF(min(width, height), max(width, height)), QPageSize.Unit.Point,
-                     "PDF page", QPageSize.SizeMatchPolicy.ExactMatch)
+    short, long = min(width, height), max(width, height)
+    tolerance = 2.0  # PDF points: accommodates sub-millimetre driver rounding.
+    size = None
+    for standard in (QPageSize.PageSizeId.Letter, QPageSize.PageSizeId.A4):
+        candidate = QPageSize(standard)
+        dimensions = candidate.size(QPageSize.Unit.Point)
+        if abs(short-dimensions.width()) <= tolerance and abs(long-dimensions.height()) <= tolerance:
+            size = candidate
+            break
+    if size is None:
+        size = QPageSize(QSizeF(short, long), QPageSize.Unit.Point,
+                         "PDF page", QPageSize.SizeMatchPolicy.FuzzyMatch)
     orientation = QPageLayout.Orientation.Landscape if width > height else QPageLayout.Orientation.Portrait
-    layout = printer.pageLayout()
+    original = QPageLayout(printer.pageLayout())
+    layout = QPageLayout(original)
     layout.setPageSize(size)
     layout.setOrientation(orientation)
-    if not printer.setPageLayout(layout):
-        raise RuntimeError("The selected printer does not support this PDF page size/orientation.")
+    def matches():
+        actual = printer.pageLayout().fullRect(QPageLayout.Unit.Point)
+        return abs(actual.width()-width) <= tolerance and abs(actual.height()-height) <= tolerance
+
+    printer.setPageLayout(layout)
+    if matches():
+        return True
+    # Some Windows drivers reject a whole layout but accept standard size and
+    # orientation independently. These are requests, not prerequisites for print.
+    printer.setPageSize(size)
+    printer.setPageOrientation(orientation)
+    if matches():
+        return True
+    # Keep the selected device's paper if source media is unavailable. Preserve
+    # source orientation where accepted; all content will be fitted, not clipped.
+    printer.setPageLayout(original)
+    printer.setPageOrientation(orientation)
+    return False
+
+
+def fitted_print_rect(image, printable_area):
+    """Centered proportional target with QPrinter fullPage=False's local origin."""
+    if printable_area.width() <= 0 or printable_area.height() <= 0:
+        raise RuntimeError("The printer has no valid printable area.")
+    scale = min(printable_area.width()/image.width(), printable_area.height()/image.height())
+    width, height = image.width()*scale, image.height()*scale
+    return QRectF((printable_area.width()-width)/2, (printable_area.height()-height)/2,
+                  width, height)
 
 
 def render_flattened_page(document, page_index, state, dpi=150, *, redact=True, for_print=False):

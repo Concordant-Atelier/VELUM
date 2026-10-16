@@ -11,7 +11,7 @@ from pathlib import Path
 import pymupdf
 from .richtext import PlainPasteTextEdit, RichControls, normalized_html, text_document
 from .precision import PrecisionTools
-from .printing import RasterOutputPreview, can_modify, print_dpi, render_flattened_page, source_page_size
+from .printing import RasterOutputPreview, can_modify, fitted_print_rect, print_dpi, render_flattened_page, source_page_size
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout, QColor, QImage, QPainter, QPainterPath, QPalette, QPen,
@@ -2815,12 +2815,9 @@ class VelumWindow(QMainWindow):
                 printer.setDocName(f"{self.source_path.stem}_edited")
                 dialog = QPrintDialog(printer, self)
                 if flattened and printer.isValid():
-                    # The dialog may select a different device; enforce the final
-                    # source size only after it is accepted.
-                    try:
-                        source_page_size(printer, processed[0])
-                    except RuntimeError:
-                        pass
+                    # A rejected media request still permits raster printing on
+                    # the selected paper. The dialog may select another device.
+                    source_page_size(printer, processed[0])
                 dialog.setWindowTitle("Print Flattened Copy" if flattened else "Print")
                 dialog.setMinMax(1, processed.page_count)
                 dialog.setOption(QAbstractPrintDialog.PrintDialogOption.PrintPageRange, True)
@@ -2844,15 +2841,6 @@ class VelumWindow(QMainWindow):
                     pages.reverse()
                 if flattened:
                     source_page_size(printer, processed[pages[0]])
-                    area = printer.pageRect(QPrinter.Unit.Point)
-                    size = processed[pages[0]].rect
-                    if area.width() < size.width-1 or area.height() < size.height-1:
-                        answer = QMessageBox.question(self, "Printer margins",
-                            "This printer has non-printing margins. Fit the flattened page into its printable area?",
-                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                            QMessageBox.StandardButton.No)
-                        if answer != QMessageBox.StandardButton.Yes:
-                            return
 
                 painter = QPainter()
                 if not painter.begin(printer):
@@ -2861,7 +2849,7 @@ class VelumWindow(QMainWindow):
                     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
                     dpi = print_dpi(processed, printer.resolution())
                     for number, page_index in enumerate(pages):
-                        if flattened:
+                        if flattened and number:
                             source_page_size(printer, processed[page_index])
                         if number and not printer.newPage():
                             raise RuntimeError("The printer could not start the next page.")
@@ -2874,16 +2862,7 @@ class VelumWindow(QMainWindow):
                             image = QImage(bytes(pixmap.samples), pixmap.width, pixmap.height, pixmap.stride,
                                            QImage.Format.Format_RGB888).copy()
                         area = printer.pageRect(QPrinter.Unit.DevicePixel)
-                        if area.width() <= 0 or area.height() <= 0:
-                            raise RuntimeError("The printer has no valid printable area.")
-                        scale = min(area.width() / image.width(), area.height() / image.height())
-                        width, height = image.width() * scale, image.height() * scale
-                        target = QRectF(
-                            (area.width() - width) / 2,
-                            (area.height() - height) / 2,
-                            width,
-                            height,
-                        )
+                        target = fitted_print_rect(image, area)
                         painter.drawImage(target, image)
                         del image  # Keep only one composed page alive, including multi-page jobs.
                     if not painter.end():
