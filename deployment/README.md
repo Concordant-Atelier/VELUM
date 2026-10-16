@@ -60,6 +60,18 @@ Version 0.4.0 distinguishes actual modification, print and high-quality-print pe
 
 `tests/test_restricted_printing.py` verifies pixel burn-in across all rotations, actual Qt print-to-PDF image extraction, page sizes/orientation, quality limits, source non-overwrite, restricted session reconstruction and tab/history isolation. Physical printer/driver acceptance is separate. See `docs/DISTRIBUTION-READINESS.md` for observed notices and unresolved public-distribution licensing decisions.
 
+## Verified 0.4.0 beta release
+
+Frozen application source: `ebea7b0`. All 36 source tests passed on ARM64 and x64 using native Windows Qt. One final build succeeded for each architecture with LTO disabled, two compiler jobs and `/Od`; each compiled 112 C files with 109 cache hits and three misses.
+
+- ARM64: all 69 bundled PE binaries are ARM64; x64: all 71 are AMD64. Icon, GUI subsystem, required plugins and version 0.4.0.0 passed audit.
+- Both standalone builds passed sanitized PDF/session/multiple-document launches. Both portable executables and the installed ARM64 executable also opened a complete synthetic modification-restricted session with all edit types, without development-runtime dependencies.
+- Both isolated installer lifecycles passed installation, launch, session registration, uninstall and synthetic user-file preservation. The normal installation and default association were preserved during testing.
+- The normal ARM64 installation is 0.4.0. Installed bytes, desktop/Start Menu launches and real `.velum` shell opening passed verification. The x64 test install was removed.
+- Read-only real-form geometry checks and an authenticated real restricted-PDF temporary print-to-PDF check passed. Redaction pixels and image-only output were inspected programmatically; source hashes stayed unchanged and temporary output was removed. No password is recorded.
+
+Both ZIPs passed CRC/content checks; final hashes are in `release/SHA256SUMS.txt`. `release/BUILD-REPORT.md` records executed checks and limits. Physical printing and native x64 hardware testing were not performed. Artifacts remain local and unsigned; public redistribution licensing is unresolved as described in `docs/DISTRIBUTION-READINESS.md`.
+
 ## Previous 0.3.0 beta qualification
 
 Application source was frozen at `ca35ef6` before either architecture build. Both use CPython 3.13.9, PySide6 6.12.0, PyMuPDF 1.28.2 and Nuitka 4.2.2. The native Windows Qt suite passed 31 tests in each environment. One final full build succeeded per architecture with the existing low-memory settings.
