@@ -46,6 +46,10 @@ def main():
         "Smart Snap uses page edges, guides, source vector form lines, objects and optional grid.\n"
         "Password-protected PDFs prompt for a password, kept only in memory for that tab.\n"
         "Save PDF produces a new output PDF; the source PDF is preserved.\n"
+        "Restricted printable PDFs use Print Flattened Copy; Save PDF respects modification restrictions.\n"
+        "Flattened printing replaces redacted pixels before sending a single opaque page image.\n"
+        "Only one page is composed in memory at a time; no temporary modified source PDF is created.\n"
+        "Print quality permissions are respected; printing-prohibited PDFs cannot be printed.\n"
         ".velum sessions preserve editable work and verify the source PDF using SHA-256.\n"
         "Keep the original source PDF with your editable session.\n"
         "New sessions use v2; existing v1 sessions remain readable. Passwords are never stored.\n"
@@ -66,6 +70,7 @@ def main():
                     shutil.copy2(path, destination)
                     supplied_notices.append(f"{name}: licenses/{name}/{file.name}")
     shutil.copy2(ROOT / "deployment/licenses/AGPL-3.0.txt", notices / "AGPL-3.0.txt")
+    shutil.copy2(ROOT / "docs/DISTRIBUTION-READINESS.md", target / "DISTRIBUTION-READINESS.md")
     third_party = (
         "Includes CPython, Qt/PySide6/Shiboken and PyMuPDF/MuPDF.\n"
         "Their respective licenses and copyright notices apply.\n"
@@ -83,6 +88,9 @@ def main():
     python_license = Path(__import__("sys").base_prefix) / "LICENSE.txt"
     if python_license.is_file():
         shutil.copy2(python_license, notices / "Python-LICENSE.txt")
+    inno_license = (args.iscc or Path(os.environ["LOCALAPPDATA"]) / "Programs/Inno Setup 6/ISCC.exe").parent / "license.txt"
+    if inno_license.is_file():
+        shutil.copy2(inno_license, notices / "Inno-Setup-LICENSE.txt")
     archive = Path(shutil.make_archive(str(target), "zip", release, target.name))
     compiler = args.iscc or Path(os.environ["LOCALAPPDATA"]) / "Programs/Inno Setup 6/ISCC.exe"
     subprocess.run([str(compiler), f"/DAppArch={arch}", f"/DAppVersion={version}", f"/DReleaseDir={target}",

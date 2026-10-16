@@ -1,6 +1,6 @@
 # VELUM
 
-VELUM — The Veiled Page — Redaction, Proof & Print. Version 0.3.0 is an offline Windows PDF editing beta, with ARM64 and x64 release targets. It does not support every PDF.
+VELUM — The Veiled Page — Redaction, Proof & Print. Version 0.4.0 is an offline Windows PDF editing beta, with ARM64 and x64 release targets. It does not support every PDF.
 
 Open PDFs or editable `.velum` sessions in separate tabs. Each tab keeps its own page, zoom, edits, Undo/Redo, saved baseline and in-memory PDF password. Use **Ctrl+Tab** / **Ctrl+Shift+Tab** to switch and **Ctrl+W** to close a tab. Closing a dirty tab prompts Save / Discard / Cancel; closing the window protects every dirty document.
 
@@ -30,7 +30,15 @@ Text uses a restricted Qt rich-text representation and a transparent 300-DPI ima
 
 Encrypted PDFs prompt for a masked password. Passwords stay in memory for their tab and are never stored in `.velum` files. Reopening an encrypted session prompts again. Processing and printing respect the PDF permissions; saved encrypted output retains encryption.
 
-Use **Preview Output** to inspect the processed result. **Print** uses the same processed document, with redactions applied last. Always visually inspect final output before sending important documents.
+Use **Preview Output** to inspect the processed result. For editable PDFs, **Print** uses the same processed document, with redactions applied last. Always visually inspect final output before sending important documents.
+
+## Restricted PDFs
+
+VELUM checks the actual permissions after authentication, including PDFs that open without a password but restrict modification. If printing is allowed while modification is restricted, you can keep VELUM edits in a `.velum` session and inspect them in Output Preview. **Save PDF** explains the restriction and does not write a modified PDF.
+
+**Print Flattened Copy** renders one source page at a time in memory, composites the pending edits and replaces redacted pixels last. Only the final opaque raster goes to the printer, including a PDF print destination. No modified source PDF or temporary raster file is created. High-quality permission permits up to 300 DPI; ordinary printing is conservatively capped at 150 DPI. Printing-prohibited PDFs cannot use this path. Owner authentication follows the permissions actually exposed by PyMuPDF.
+
+Source paper size and visible orientation are carried to the printer. If hardware margins require fitting, VELUM asks before scaling; an unsupported page size produces an error. Restricted native form appearances use basic Qt text/checkbox rendering; unusual fonts or complex widget appearances may differ. Unrestricted form processing is unchanged. Review print settings and final output.
 
 ## Run
 

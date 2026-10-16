@@ -2,7 +2,7 @@
 
 The authoritative version is `pyproject.toml`. Packaging does not change the editor or its output-processing pipeline. `deployment/VELUM.py` calls the same `velum.app.main` used by source launches.
 
-Version 0.3.0 adds rich text, Quick Text, vector Highlight/Strikeout, rulers, mm geometry, guides, grid and cached vector-form snapping to the accepted independent tab/password workflow. `.velum` v2 stores rich formatting and markup; v1 still loads. Sessions never contain passwords, guides or grid preferences. Both release targets use the same frozen source commit.
+Version 0.4.0 retains the precision/rich-text/tab/password workflow and adds memory-only flattened printing for modification-restricted PDFs that permit printing. `.velum` v2 stores rich formatting and markup; v1 still loads. Sessions never contain passwords, guides or grid preferences. Both release targets use the same frozen source commit.
 
 ## Prerequisites
 
@@ -22,7 +22,7 @@ From the repository root in PowerShell:
 .\.venv\Scripts\python.exe tools\audit_release.py dist\VELUM-arm64.dist --arch arm64
 .\.venv\Scripts\python.exe tools\verify_release.py --exe dist\VELUM-arm64.dist\VELUM.exe --arch arm64
 .\.venv\Scripts\python.exe tools\package_windows.py --arch arm64
-.\tools\verify_installer.ps1 -Installer release\VELUM-0.3.0-Setup-windows-arm64.exe -Arch arm64 -Isolated
+.\tools\verify_installer.ps1 -Installer release\VELUM-0.4.0-Setup-windows-arm64.exe -Arch arm64 -Isolated
 
 # After ARM64 verification, build the same frozen source with the x64 environment:
 .\.venv-x64\Scripts\python.exe -m pip install -r deployment\requirements-build.txt
@@ -31,7 +31,7 @@ From the repository root in PowerShell:
 .\.venv-x64\Scripts\python.exe tools\audit_release.py dist\VELUM-x64.dist --arch x64
 .\.venv-x64\Scripts\python.exe tools\verify_release.py --exe dist\VELUM-x64.dist\VELUM.exe --arch x64
 .\.venv-x64\Scripts\python.exe tools\package_windows.py --arch x64
-.\tools\verify_installer.ps1 -Installer release\VELUM-0.3.0-Setup-windows-x64.exe -Arch x64 -Isolated
+.\tools\verify_installer.ps1 -Installer release\VELUM-0.4.0-Setup-windows-x64.exe -Arch x64 -Isolated
 ```
 
 `build_windows.py` reuses MSVC discovery through `vswhere -products *` and requires the Python executable PE architecture to match the target. It stages the existing entrypoint/spec under ignored `deployment/.generated/<arch>/`, keeping intermediate trees, compiler targets and `dist/VELUM-<arch>.dist` separate. It invokes `pyside6-deploy` with Nuitka 4.2.2 in standalone mode. Both architectures retain two compiler jobs, `--lto=no` and MSVC `/Od` through Nuitka's `CCFLAGS` override. LTO and `/Ox` previously exhausted compiler memory. The release CRT and prebuilt optimized Qt/MuPDF libraries stay unchanged. Final PE checks require ARM64 (`0xAA64`) or AMD64 (`0x8664`) as selected. The audit rejects runtime binaries from the other architecture. Qt plugins and Windows runtime DLLs are included by Nuitka's existing PySide6 plugin. No one-file extraction, console or Python installation is required.
@@ -54,7 +54,13 @@ The supplied artwork remains unchanged. Packages contain `THIRD-PARTY-NOTICES.tx
 
 Source acceptance includes synthetic rich formatting, lists/alignment, v1 migration/v2 round-trip, page markup, redaction ordering, all four rotations, ruler/scroll alignment, exact geometry/nudges, guides/grid exclusion, snap priority/cache and Quick Text. Run the suite with `QT_QPA_PLATFORM=windows` for installed-font/native-DPI verification; headless offscreen checks supplement it. `verify_form_geometry.py <pdf> --report <path>` can inspect an authorized real form read-only and verify vector snap targets and unchanged source SHA-256. Do not bundle that PDF or its screenshots.
 
-## Verified 0.3.0 beta release
+## Restricted-print verification
+
+Version 0.4.0 distinguishes actual modification, print and high-quality-print permissions after authentication, including owner-only protection without an opening password. Restricted editing/Output Preview use a memory-only raster compositor; Save PDF remains prohibited, while .velum sidecars remain available. Only final opaque page pixels enter QPrinter, with redaction bytes replaced last. High-quality output is capped at 300 DPI and ordinary printing at 150 DPI. Source paper size/orientation is retained; hardware-margin fitting requires consent. No modified source PDF or temporary raster is used.
+
+`tests/test_restricted_printing.py` verifies pixel burn-in across all rotations, actual Qt print-to-PDF image extraction, page sizes/orientation, quality limits, source non-overwrite, restricted session reconstruction and tab/history isolation. Physical printer/driver acceptance is separate. See `docs/DISTRIBUTION-READINESS.md` for observed notices and unresolved public-distribution licensing decisions.
+
+## Previous 0.3.0 beta qualification
 
 Application source was frozen at `ca35ef6` before either architecture build. Both use CPython 3.13.9, PySide6 6.12.0, PyMuPDF 1.28.2 and Nuitka 4.2.2. The native Windows Qt suite passed 31 tests in each environment. One final full build succeeded per architecture with the existing low-memory settings.
 
@@ -65,7 +71,7 @@ Application source was frozen at `ca35ef6` before either architecture build. Bot
 
 The separate x64 Python was installed from the official [CPython 3.13.9 release](https://www.python.org/downloads/release/python-3139/), preserving ARM64 Python and the original venv. The downloaded installer had a valid Python Software Foundation signature and matched the published MD5. On this ARM64 host, `platform.machine()` also reports ARM64 inside x64 Python; the scripts therefore qualify the interpreter and native dependencies by their actual PE headers.
 
-The normal local installation is ARM64 0.3.0. Start Menu, the existing desktop shortcut and default `.velum` shell opening were verified against that installed executable. The x64 test install was removed without altering the production association. Synthetic user files survived both isolated uninstalls. No ordinary PDF association was registered.
+The normal local installation at that release was ARM64 0.3.0. Start Menu, the existing desktop shortcut and default `.velum` shell opening were verified against that installed executable. The x64 test install was removed without altering the production association. Synthetic user files survived both isolated uninstalls. No ordinary PDF association was registered.
 
 Final artifacts, SHA-256 values and verification details are recorded under ignored `release/` in `SHA256SUMS.txt` and `BUILD-REPORT.md`. They are unsigned beta artifacts; third-party notices do not establish public redistribution clearance. Physical printing, a complete manual feature pass and testing on native x64 hardware remain outside the checks performed here.
 

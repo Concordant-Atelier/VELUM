@@ -1,7 +1,0 @@
-Metadata-Version: 2.4
-Name: velum
-Version: 0.1.0
-Summary: A lightweight desktop PDF viewer
-Requires-Python: >=3.13
-Requires-Dist: PyMuPDF>=1.24
-Requires-Dist: PySide6>=6.8

@@ -11,6 +11,7 @@ from pathlib import Path
 import pymupdf
 from .richtext import PlainPasteTextEdit, RichControls, normalized_html, text_document
 from .precision import PrecisionTools
+from .printing import RasterOutputPreview, can_modify, print_dpi, render_flattened_page, source_page_size
 from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAbstractTextDocumentLayout, QColor, QImage, QPainter, QPainterPath, QPalette, QPen,
@@ -45,6 +46,13 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
+)
+
+
+RESTRICTED_PDF_MESSAGE = (
+    "This PDF restricts modification, so VELUM cannot save a modified PDF.\n\n"
+    "If printing is permitted, use Print Flattened Copy to print your VELUM edits and "
+    "redactions without changing the original. Save VELUM Session preserves editable work."
 )
 
 
@@ -423,7 +431,7 @@ def create_processed_document(source_path, selections, form_values, added_text, 
     """Return a fresh processed document; the caller must close it."""
     document = open_authenticated_pdf(source_path, password)
     try:
-        if password is not None and not document.permissions & pymupdf.PDF_PERM_MODIFY:
+        if not can_modify(document):
             raise PermissionError("The supplied password does not permit editing this PDF.")
         apply_form_values(document, form_values)
         # Widget values and appearances must become page content before redaction.
@@ -1519,7 +1527,7 @@ class VelumWindow(QMainWindow):
         save_button = QPushButton("Save PDF")
         save_button.clicked.connect(self.save_pdf)
         output_toolbar.addWidget(save_button)
-        print_button = QPushButton("Print")
+        print_button = self.print_button = QPushButton("Print")
         print_button.clicked.connect(self.print_pdf)
         output_toolbar.addWidget(print_button)
         clear_button = QPushButton("Clear Redactions")
@@ -1629,6 +1637,7 @@ class VelumWindow(QMainWindow):
 
     def update_document_actions(self):
         has_document = self.document is not None
+        self.print_button.setText("Print Flattened Copy" if has_document and not can_modify(self.document) else "Print")
         for action in self.document_actions:
             action.setEnabled(has_document)
         for widget in self.editing_widgets:
@@ -1969,6 +1978,8 @@ class VelumWindow(QMainWindow):
 
         self.install_document(document, Path(path).resolve(), fingerprint,
                               snapshot_state({}, {}, {}, {}, {}), password=password)
+        if not can_modify(document) and document.permissions & pymupdf.PDF_PERM_PRINT:
+            QMessageBox.information(self, "Restricted PDF", RESTRICTED_PDF_MESSAGE)
 
     def install_document(self, document, path, fingerprint, state, preview=None, page_number=1,
                          session_path=None, password=None):
@@ -2071,14 +2082,18 @@ class VelumWindow(QMainWindow):
             document, password = opened
             state = load_session_state(payload.get("state"), document, payload["version"])
             values = state_values(state)
-            preview = create_processed_document(
-                path, {}, values["form_values"], values["added_text"], values["choice_marks"],
-                values["signatures"], password=password, markups=values["markups"],
-            )
+            if can_modify(document):
+                preview = create_processed_document(
+                    path, {}, values["form_values"], values["added_text"], values["choice_marks"],
+                    values["signatures"], password=password, markups=values["markups"],
+                )
             page = payload.get("page", 1)
             if type(page) is not int or not 1 <= page <= document.page_count:
                 raise ValueError("Invalid current page in session.")
-            preview[page - 1].get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom))
+            if preview is not None:
+                preview[page - 1].get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom))
+            else:
+                render_flattened_page(document, page - 1, values, 72*self.zoom, redact=False)
             if source_fingerprint(path) != expected:
                 raise ValueError("The source PDF changed while loading the session.")
             self.install_document(document, path, expected, state, preview, page, session_path,
@@ -2142,22 +2157,23 @@ class VelumWindow(QMainWindow):
         display_document = self.output_document if self.output_document is not None else (
             self.preview_document if self.preview_document is not None else self.document
         )
-        page = display_document[page_number - 1]
-        pixmap = page.get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom), alpha=False)
-        pixels = bytes(pixmap.samples)
-        image = QImage(
-            pixels,
-            pixmap.width,
-            pixmap.height,
-            pixmap.stride,
-            QImage.Format.Format_RGB888,
-        ).copy()
+        if not can_modify(self.document):
+            page = self.document[page_number - 1]
+            image = render_flattened_page(self.document, page_number - 1,
+                self.raster_state(), 72*self.zoom, redact=self.output_document is not None)
+            origin = (0, 0)
+        else:
+            page = display_document[page_number - 1]
+            pixmap = page.get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom), alpha=False)
+            image = QImage(bytes(pixmap.samples), pixmap.width, pixmap.height, pixmap.stride,
+                           QImage.Format.Format_RGB888).copy()
+            origin = (pixmap.x, pixmap.y)
         self.page_view.set_page(
             page,
             QPixmap.fromImage(image),
             self.zoom,
             self.selections.get(page_number - 1, []),
-            (pixmap.x, pixmap.y),
+            origin,
             self.added_text.get(page_number - 1, []),
             self.choice_marks.get(page_number - 1, []),
             self.signatures.get(page_number - 1, []),
@@ -2571,8 +2587,16 @@ class VelumWindow(QMainWindow):
             raise ValueError("The source PDF has changed. Reopen it and select again.")
         return document
 
+    def raster_state(self):
+        return {"form_values": self.form_values,
+                **{name: getattr(self, name) for name in STATE_COLLECTIONS}}
+
     def refresh_preview(self):
         # Cache a separate preview copy; never edit the viewer/source document.
+        if not can_modify(self.document):
+            self.show_page(self.page_number.value())
+            self.refresh_edits()
+            return
         preview = self.processed_document(redact=False)
         previous = self.preview_document
         horizontal = self.scroll_area.horizontalScrollBar().value()
@@ -2598,7 +2622,7 @@ class VelumWindow(QMainWindow):
             self.preview_button.setChecked(False)
             return
         try:
-            output = self.processed_document()
+            output = self.processed_document() if can_modify(self.document) else RasterOutputPreview()
         except Exception as error:
             self.preview_button.setChecked(False)
             QMessageBox.critical(self, "Cannot preview output", str(error))
@@ -2747,6 +2771,9 @@ class VelumWindow(QMainWindow):
     def save_pdf(self):
         if not self.require_document():
             return False
+        if not can_modify(self.document):
+            QMessageBox.warning(self, "Cannot save modified PDF", RESTRICTED_PDF_MESSAGE)
+            return False
         suggested = self.source_path.with_name(f"{self.source_path.stem}_edited.pdf")
         dialog = QFileDialog(self, "Save PDF")
         dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptSave)
@@ -2777,13 +2804,24 @@ class VelumWindow(QMainWindow):
         if not self.require_document():
             return
         try:
-            if self.source_password is not None and not self.document.permissions & pymupdf.PDF_PERM_PRINT:
-                raise PermissionError("The supplied password does not permit printing this PDF.")
-            with self.processed_document() as processed:
+            print_dpi(self.document)
+            flattened = not can_modify(self.document)
+            if flattened and source_fingerprint(self.source_path) != self.source_hash:
+                raise ValueError("The source PDF has changed on disk. Reopen it before printing.")
+            with (open_authenticated_pdf(self.source_path, self.source_password) if flattened
+                  else self.processed_document()) as processed:
+                print_dpi(processed)
                 printer = QPrinter(QPrinter.PrinterMode.HighResolution)
                 printer.setDocName(f"{self.source_path.stem}_edited")
                 dialog = QPrintDialog(printer, self)
-                dialog.setWindowTitle("Print")
+                if flattened and printer.isValid():
+                    # The dialog may select a different device; enforce the final
+                    # source size only after it is accepted.
+                    try:
+                        source_page_size(printer, processed[0])
+                    except RuntimeError:
+                        pass
+                dialog.setWindowTitle("Print Flattened Copy" if flattened else "Print")
                 dialog.setMinMax(1, processed.page_count)
                 dialog.setOption(QAbstractPrintDialog.PrintDialogOption.PrintPageRange, True)
                 dialog.setOption(QAbstractPrintDialog.PrintDialogOption.PrintSelection, False)
@@ -2804,28 +2842,37 @@ class VelumWindow(QMainWindow):
                 pages = list(range(first - 1, last))
                 if printer.pageOrder() == QPrinter.PageOrder.LastPageFirst:
                     pages.reverse()
+                if flattened:
+                    source_page_size(printer, processed[pages[0]])
+                    area = printer.pageRect(QPrinter.Unit.Point)
+                    size = processed[pages[0]].rect
+                    if area.width() < size.width-1 or area.height() < size.height-1:
+                        answer = QMessageBox.question(self, "Printer margins",
+                            "This printer has non-printing margins. Fit the flattened page into its printable area?",
+                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                            QMessageBox.StandardButton.No)
+                        if answer != QMessageBox.StandardButton.Yes:
+                            return
 
                 painter = QPainter()
                 if not painter.begin(printer):
                     raise RuntimeError("The printer could not start the print job.")
                 try:
                     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-                    dpi = max(72, min(300, printer.resolution()))
+                    dpi = print_dpi(processed, printer.resolution())
                     for number, page_index in enumerate(pages):
+                        if flattened:
+                            source_page_size(printer, processed[page_index])
                         if number and not printer.newPage():
                             raise RuntimeError("The printer could not start the next page.")
                         # Render only the fresh document after all edits and redactions.
-                        pixmap = processed[page_index].get_pixmap(
-                            dpi=dpi, colorspace=pymupdf.csRGB, alpha=False
-                        )
-                        pixels = bytes(pixmap.samples)
-                        image = QImage(
-                            pixels,
-                            pixmap.width,
-                            pixmap.height,
-                            pixmap.stride,
-                            QImage.Format.Format_RGB888,
-                        ).copy()
+                        if flattened:
+                            image = render_flattened_page(processed, page_index, self.raster_state(),
+                                                          dpi, for_print=True)
+                        else:
+                            pixmap = processed[page_index].get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+                            image = QImage(bytes(pixmap.samples), pixmap.width, pixmap.height, pixmap.stride,
+                                           QImage.Format.Format_RGB888).copy()
                         area = printer.pageRect(QPrinter.Unit.DevicePixel)
                         if area.width() <= 0 or area.height() <= 0:
                             raise RuntimeError("The printer has no valid printable area.")
@@ -2838,6 +2885,7 @@ class VelumWindow(QMainWindow):
                             height,
                         )
                         painter.drawImage(target, image)
+                        del image  # Keep only one composed page alive, including multi-page jobs.
                     if not painter.end():
                         raise RuntimeError("The print job could not be completed.")
                 except Exception:

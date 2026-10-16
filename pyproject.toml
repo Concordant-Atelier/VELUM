@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "velum"
-version = "0.3.0"
+version = "0.4.0"
 description = "An offline Windows PDF form filling, markup and redaction utility"
 requires-python = ">=3.13"
 dependencies = [
