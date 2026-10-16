@@ -1,10 +1,33 @@
-param([Parameter(Mandatory=$true)][string]$Installer)
+param([Parameter(Mandatory=$true)][string]$Installer, [switch]$Isolated)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $installerPath = (Resolve-Path -LiteralPath $Installer).Path
 $target = Join-Path $root 'build\installer-verification'
 $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{D6D88B86-7EA2-4B2D-B774-8899D542ACD1}_is1'
-if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $uninstallKey) -or (Test-Path 'HKCU:\Software\Classes\ConcordantAtelier.VELUM.Session') -or (Test-Path 'HKCU:\Software\Classes\.velum')) {
+$sessionClass = 'ConcordantAtelier.VELUM.Session'
+$group = 'VELUM'
+$productionCommandKey = 'HKCU:\Software\Classes\ConcordantAtelier.VELUM.Session\shell\open\command'
+$originalCommand = if (Test-Path -LiteralPath $productionCommandKey) { (Get-Item -LiteralPath $productionCommandKey).GetValue('') } else { $null }
+$extensionKey = 'HKCU:\Software\Classes\.velum'
+$originalDefault = if (Test-Path -LiteralPath $extensionKey) { (Get-Item -LiteralPath $extensionKey).GetValue('') } else { $null }
+if ($Isolated) {
+    # Same payload/definition with a test-only AppId, group and ProgID. Never
+    # replace the normal install or the user's default .velum association.
+    $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{B57F1F5D-C846-487E-9B7A-495FCD674F43}_is1'
+    $sessionClass = 'ConcordantAtelier.VELUM.Verification.Session'
+    $group = 'VELUM Verification'
+    $version = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'pyproject.toml')), '(?m)^version = "([^"]+)"').Groups[1].Value
+    if (!$version) { throw 'Project version was not found.' }
+    $payload = Join-Path $root "release\VELUM-$version-windows-arm64"
+    if (!(Test-Path -LiteralPath (Join-Path $payload 'VELUM.exe'))) { throw 'Versioned portable payload is missing.' }
+    $setupFolder = Join-Path $root 'build\installer-verification-setup'
+    New-Item -ItemType Directory -Path $setupFolder -Force | Out-Null
+    $compiler = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
+    & $compiler '/DVerificationInstall=1' "/DAppVersion=$version" "/DReleaseDir=$payload" "/DOutputDir=$setupFolder" (Join-Path $root 'deployment\velum.iss')
+    if ($LASTEXITCODE -ne 0) { throw 'Isolated installer compilation failed.' }
+    $installerPath = Join-Path $setupFolder "VELUM-$version-Setup-windows-arm64-Verification.exe"
+}
+if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $uninstallKey) -or (Test-Path "HKCU:\Software\Classes\$sessionClass") -or (!$Isolated -and (Test-Path -LiteralPath $extensionKey))) {
     throw 'An existing VELUM install/association or test directory must be inspected before this isolated test.'
 }
 $log = Join-Path $root 'build\installer-test.log'
@@ -12,16 +35,18 @@ $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$target
 $install = Start-Process -FilePath $installerPath -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
 if ($install.ExitCode -ne 0) { throw "Installer exit code: $($install.ExitCode)" }
 $exe = Join-Path $target 'VELUM.exe'
-$shortcutPath = Join-Path ([Environment]::GetFolderPath('StartMenu')) 'Programs\VELUM\VELUM.lnk'
+$shortcutPath = Join-Path ([Environment]::GetFolderPath('StartMenu')) "Programs\$group\VELUM.lnk"
 $uninstaller = Join-Path $target 'unins000.exe'
 $verified = $false
 try {
     if (!(Test-Path -LiteralPath $exe) -or !(Test-Path -LiteralPath $shortcutPath) -or !(Test-Path -LiteralPath $uninstallKey)) { throw 'Missing installed executable, shortcut or uninstall registration.' }
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
     if ($shortcut.TargetPath -ne $exe) { throw 'Shortcut points to the wrong executable.' }
-    $association = (Get-Item 'HKCU:\Software\Classes\ConcordantAtelier.VELUM.Session\shell\open\command').GetValue('')
+    $association = (Get-Item "HKCU:\Software\Classes\$sessionClass\shell\open\command").GetValue('')
     if ($association -ne "`"$exe`" `"%1`"") { throw 'Incorrect session association command.' }
-    & (Join-Path $root '.venv\Scripts\python.exe') (Join-Path $root 'tools\verify_release.py') --exe $exe --report (Join-Path $root 'build\installed-verification.json')
+    $checks = @((Join-Path $root 'tools\verify_release.py'), '--exe', $exe, '--report', (Join-Path $root 'build\installed-verification.json'))
+    if (!$Isolated) { $checks += '--shell-session' }
+    & (Join-Path $root '.venv\Scripts\python.exe') @checks
     if ($LASTEXITCODE -ne 0) { throw 'Installed application verification failed.' }
     # These are synthetic user-file sentinels, never personal documents.
     Set-Content -LiteralPath (Join-Path $target 'user-created.pdf') -Value 'Synthetic uninstall preservation sentinel'
@@ -35,7 +60,12 @@ try {
     }
 }
 if (!$verified) { throw 'Installation verification did not complete.' }
-if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $shortcutPath) -or (Test-Path -LiteralPath $uninstallKey) -or (Test-Path 'HKCU:\Software\Classes\ConcordantAtelier.VELUM.Session')) { throw 'Uninstall left application registration or executable behind.' }
+if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $shortcutPath) -or (Test-Path -LiteralPath $uninstallKey) -or (Test-Path "HKCU:\Software\Classes\$sessionClass")) { throw 'Uninstall left application registration or executable behind.' }
+if ($Isolated) {
+    $currentCommand = if (Test-Path -LiteralPath $productionCommandKey) { (Get-Item -LiteralPath $productionCommandKey).GetValue('') } else { $null }
+    $currentDefault = if (Test-Path -LiteralPath $extensionKey) { (Get-Item -LiteralPath $extensionKey).GetValue('') } else { $null }
+    if ($currentCommand -ne $originalCommand -or $currentDefault -ne $originalDefault) { throw 'The production .velum association was changed by the isolated test.' }
+}
 foreach ($name in @('user-created.pdf', 'user-created.velum')) {
     $sentinel = Join-Path $target $name
     if (!(Test-Path -LiteralPath $sentinel)) { throw "Uninstall removed user file: $name" }
@@ -44,5 +74,5 @@ foreach ($name in @('user-created.pdf', 'user-created.velum')) {
 # Non-recursive removal succeeds only if no unexpected contents remain.
 if (Get-ChildItem -LiteralPath $target -Force) { throw 'Unexpected contents remain in the isolated install directory.' }
 Remove-Item -LiteralPath $target
-@{install='passed'; launch='passed'; shortcut='passed'; association='passed'; uninstall='passed'; user_files_preserved=$true} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'build\installer-verification.json')
-Write-Output 'Install, shortcut, .velum association, sanitized launches, uninstall and user-file preservation passed.'
+@{install='passed'; launch='passed'; shortcut='passed'; registered_session_command='passed'; default_association_preserved=[bool]$Isolated; uninstall='passed'; user_files_preserved=$true; isolated=[bool]$Isolated} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'build\installer-verification.json')
+Write-Output 'Install, shortcut, registered session command, sanitized launches, uninstall and user-file preservation passed.'

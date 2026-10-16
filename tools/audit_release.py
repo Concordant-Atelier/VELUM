@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import tomllib
 
 import pefile
 
@@ -54,6 +55,9 @@ def main():
         assert strings["ProductName"] == "VELUM"
         assert strings["FileDescription"] == DESCRIPTION
         assert strings["OriginalFilename"] == "VELUM.exe"
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+        numeric = ".".join(version.split(".") + ["0"] * (4 - len(version.split("."))))
+        assert strings["FileVersion"] == numeric and strings["ProductVersion"] == numeric
     for name in ("qwindows.dll", "qjpeg.dll", "qico.dll", "Qt6PrintSupport.dll", "python313.dll", "_mupdf.pyd"):
         assert any(path.name.lower() == name.lower() for path in files), f"Missing runtime component: {name}"
     assert (folder / "velum/assets/velum.ico").read_bytes() == artwork

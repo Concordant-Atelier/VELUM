@@ -72,6 +72,12 @@ def source_checks(app, folder, pdf, session, payload):
     assert window.document.page_count == 2
     assert not app.windowIcon().isNull()
     window.load_session_path(session)
+    assert window.tabs.count() == 2
+    session_context = window.context
+    window.tabs.setCurrentIndex(0)
+    assert window.source_path == pdf and not window.selections and not window.dirty
+    window.tabs.setCurrentIndex(1)
+    assert window.context is session_context
     assert window.session_path == session
     assert session_state_data(window.edit_state()) == payload["state"]
     assert window.history_index == 0 and len(window.history) == 1
@@ -117,10 +123,12 @@ def source_checks(app, folder, pdf, session, payload):
     assert fingerprint(pdf) == before
     window.close()
     app.processEvents()
-    return "Passed: PDF/session load, icon, Save/Print actions, history/dirty restore, malformed/hash-mismatch rejection, processed save/render, secret text removal, unchanged source SHA-256."
+    return "Passed: independent PDF/session tabs, icon, Save/Print actions, history/dirty restore, malformed/hash-mismatch rejection, processed save/render, secret text removal, unchanged source SHA-256."
 
 
 def launch_check(command, argument, folder, sanitized=True):
+    arguments = list(argument) if isinstance(argument, (tuple, list)) else ([argument] if argument else [])
+    expected_name = arguments[-1].name if arguments else None
     environment = os.environ.copy()
     if sanitized:
         for key in list(environment):
@@ -130,7 +138,7 @@ def launch_check(command, argument, folder, sanitized=True):
     user32 = ctypes.windll.user32
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    process = subprocess.Popen([*command, *([str(argument)] if argument else [])], cwd=folder, env=environment)
+    process = subprocess.Popen([*command, *map(str, arguments)], cwd=folder, env=environment)
     # The Windows venv redirector creates a child Python process owning the window.
     allowed_pids = {process.pid}
     matched = []
@@ -155,7 +163,7 @@ def launch_check(command, argument, folder, sanitized=True):
                     windows.append((handle, title.value))
                 return True
             user32.EnumWindows(collect, 0)
-            matched = [(handle, title) for handle, title in windows if title.startswith("VELUM") and (argument is None or argument.name in title)]
+            matched = [(handle, title) for handle, title in windows if title.startswith("VELUM") and (expected_name is None or expected_name in title)]
             if matched:
                 break
             time.sleep(0.25)
@@ -238,9 +246,11 @@ def main():
         pdf, session, payload = fixtures(folder)
         results["source_checks"] = source_checks(app, folder, pdf, session, payload)
         results["source_launch"] = launch_check([sys.executable, "-m", "velum"], pdf, folder, sanitized=False)
+        results["source_multiple_documents"] = launch_check([sys.executable, "-m", "velum"], [pdf, session], folder, sanitized=False)
         if args.exe:
             exe = args.exe.resolve()
-            results["packaged_launches"] = [launch_check([str(exe)], argument, folder) for argument in (None, pdf, session)]
+            results["packaged_launches"] = [launch_check([str(exe)], argument, folder)
+                                           for argument in (None, pdf, session, [pdf, session])]
             if args.shell_session:
                 results["session_shell_open"] = shell_session_check(session, exe, folder)
         results["source_unchanged"] = fingerprint(pdf) == payload["source"]["sha256"]

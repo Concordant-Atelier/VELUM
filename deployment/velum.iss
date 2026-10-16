@@ -8,20 +8,31 @@
 #ifndef OutputDir
   #error OutputDir is required
 #endif
+#ifdef VerificationInstall
+  #define VelumId "{{B57F1F5D-C846-487E-9B7A-495FCD674F43}"
+  #define VelumGroup "VELUM Verification"
+  #define SessionClass "ConcordantAtelier.VELUM.Verification.Session"
+  #define SetupSuffix "-Verification"
+#else
+  #define VelumId "{{D6D88B86-7EA2-4B2D-B774-8899D542ACD1}"
+  #define VelumGroup "VELUM"
+  #define SessionClass "ConcordantAtelier.VELUM.Session"
+  #define SetupSuffix ""
+#endif
 
 [Setup]
-AppId={{D6D88B86-7EA2-4B2D-B774-8899D542ACD1}
+AppId={#VelumId}
 AppName=VELUM
 AppVersion={#AppVersion}
 AppPublisher=Concordant Atelier
 AppComments=VELUM — The Veiled Page — Redaction, Proof & Print
 DefaultDirName={localappdata}\Programs\VELUM
-DefaultGroupName=VELUM
+DefaultGroupName={#VelumGroup}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=arm64
 ArchitecturesInstallIn64BitMode=arm64
 OutputDir={#OutputDir}
-OutputBaseFilename=VELUM-{#AppVersion}-Setup-windows-arm64
+OutputBaseFilename=VELUM-{#AppVersion}-Setup-windows-arm64{#SetupSuffix}
 SetupIconFile=..\assets\velum.ico
 UninstallDisplayIcon={app}\VELUM.exe
 Compression=lzma2
@@ -45,11 +56,13 @@ Name: "{autodesktop}\VELUM"; Filename: "{app}\VELUM.exe"; WorkingDir: "{app}"; T
 
 [Registry]
 ; Register only VELUM's own format, never ordinary PDFs or Windows UserChoice.
-Root: HKCU; Subkey: "Software\Classes\.velum"; ValueType: string; ValueName: ""; ValueData: "ConcordantAtelier.VELUM.Session"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: sessionassociation
-Root: HKCU; Subkey: "Software\Classes\.velum\OpenWithProgids"; ValueType: string; ValueName: "ConcordantAtelier.VELUM.Session"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: sessionassociation
-Root: HKCU; Subkey: "Software\Classes\ConcordantAtelier.VELUM.Session"; ValueType: string; ValueData: "VELUM Editable Session"; Flags: uninsdeletekey; Tasks: sessionassociation
-Root: HKCU; Subkey: "Software\Classes\ConcordantAtelier.VELUM.Session\DefaultIcon"; ValueType: string; ValueData: "{app}\VELUM.exe,0"; Tasks: sessionassociation
-Root: HKCU; Subkey: "Software\Classes\ConcordantAtelier.VELUM.Session\shell\open\command"; ValueType: string; ValueData: """{app}\VELUM.exe"" ""%1"""; Tasks: sessionassociation
+#ifndef VerificationInstall
+Root: HKCU; Subkey: "Software\Classes\.velum"; ValueType: string; ValueName: ""; ValueData: "{#SessionClass}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: sessionassociation
+#endif
+Root: HKCU; Subkey: "Software\Classes\.velum\OpenWithProgids"; ValueType: string; ValueName: "{#SessionClass}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty; Tasks: sessionassociation
+Root: HKCU; Subkey: "Software\Classes\{#SessionClass}"; ValueType: string; ValueData: "VELUM Editable Session"; Flags: uninsdeletekey; Tasks: sessionassociation
+Root: HKCU; Subkey: "Software\Classes\{#SessionClass}\DefaultIcon"; ValueType: string; ValueData: "{app}\VELUM.exe,0"; Tasks: sessionassociation
+Root: HKCU; Subkey: "Software\Classes\{#SessionClass}\shell\open\command"; ValueType: string; ValueData: """{app}\VELUM.exe"" ""%1"""; Tasks: sessionassociation
 
 [Run]
 Filename: "{app}\VELUM.exe"; Description: "Launch VELUM"; Flags: nowait postinstall skipifsilent

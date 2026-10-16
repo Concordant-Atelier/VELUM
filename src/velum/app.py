@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import tempfile
+from dataclasses import dataclass, field
 from math import ceil, isfinite
 from pathlib import Path
 
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QTabBar,
     QToolBar,
     QTreeWidget,
     QTreeWidgetItem,
@@ -1240,39 +1242,91 @@ class EditsTree(QTreeWidget):
         super().keyPressEvent(event)
 
 
+@dataclass
+class DocumentContext:
+    """One open document's editable state and resources; no editor widgets."""
+
+    document: object = None
+    source_path: Path | None = None
+    source_hash: str | None = None
+    source_password: str | None = None
+    session_path: Path | None = None
+    zoom: float = 1.25
+    current_page: int = 1
+    scroll: tuple = (0, 0)
+    selections: dict = field(default_factory=dict)
+    form_values: dict = field(default_factory=dict)
+    original_form_values: dict = field(default_factory=dict)
+    added_text: dict = field(default_factory=dict)
+    choice_marks: dict = field(default_factory=dict)
+    signatures: dict = field(default_factory=dict)
+    signature_image: bytes | None = None
+    preview_document: object = None
+    output_document: object = None
+    object_clipboard: list = field(default_factory=list)
+    dirty: bool = False
+    history_index: int = 0
+    saved_state: tuple = field(init=False)
+    history: list = field(init=False)
+
+    def __post_init__(self):
+        self.saved_state = snapshot_state(
+            self.form_values, *(getattr(self, name) for name in STATE_COLLECTIONS)
+        )
+        self.history = [self.saved_state]
+
+    def close(self):
+        for name in ("output_document", "preview_document", "document"):
+            document = getattr(self, name)
+            if document is not None:
+                document.close()
+                setattr(self, name, None)
+        self.source_password = None
+
+
+def context_property(name):
+    """Bind existing editor methods to the active document's state."""
+    return property(lambda window: getattr(window.context, name),
+                    lambda window, value: setattr(window.context, name, value))
+
+
 class VelumWindow(QMainWindow):
+    document = context_property("document")
+    source_path = context_property("source_path")
+    source_hash = context_property("source_hash")
+    source_password = context_property("source_password")
+    session_path = context_property("session_path")
+    zoom = context_property("zoom")
+    selections = context_property("selections")
+    form_values = context_property("form_values")
+    original_form_values = context_property("original_form_values")
+    added_text = context_property("added_text")
+    choice_marks = context_property("choice_marks")
+    signatures = context_property("signatures")
+    signature_image = context_property("signature_image")
+    preview_document = context_property("preview_document")
+    output_document = context_property("output_document")
+    dirty = context_property("dirty")
+    object_clipboard = context_property("object_clipboard")
+    saved_state = context_property("saved_state")
+    history = context_property("history")
+    history_index = context_property("history_index")
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("VELUM")
         self.resize(1000, 800)
-        self.document = None
-        self.source_path = None
-        self.source_hash = None
-        self.source_password = None
-        self.session_path = None
-        self.zoom = 1.25
-        self.selections = {}
-        self.form_values = {}
-        self.original_form_values = {}
-        self.added_text = {}
+        self.context = DocumentContext()
+        self.documents = []
         self.last_font_family = QApplication.font().family()
         self.last_font_size = 12.0
-        self.choice_marks = {}
         self.last_mark_style = "x"
         self.last_mark_size = 12
-        self.signatures = {}
-        self.signature_image = None
-        self.preview_document = None
-        self.output_document = None
         self.preview_state = None
         self.active_tool = None
         self.tool_buttons = {}
-        self.dirty = False
-        self.object_clipboard = []
-        self.saved_state = self.edit_state()
-        self.history = [self.saved_state]
-        self.history_index = 0
         self.restoring_history = False
+        self.document_actions = []
 
         file_menu = self.menuBar().addMenu("File")
         for label, shortcut, callback in (
@@ -1283,6 +1337,8 @@ class VelumWindow(QMainWindow):
             action = file_menu.addAction(label)
             action.setShortcut(QKeySequence(shortcut))
             action.triggered.connect(callback)
+            if callback != self.open_pdf:
+                self.document_actions.append(action)
         file_menu.addSeparator()
         open_session = file_menu.addAction("Open VELUM Session…", self.open_session)
         open_session.setShortcut(QKeySequence("Ctrl+Shift+O"))
@@ -1290,6 +1346,13 @@ class VelumWindow(QMainWindow):
         save_session = file_menu.addAction("Save VELUM Session…", self.save_session)
         save_session.setShortcut(QKeySequence("Ctrl+Shift+S"))
         save_session.setToolTip("Preserve editable objects in a .velum file; Save PDF creates the finished PDF.")
+        self.close_tab_action = file_menu.addAction("Close Tab", lambda: self.close_tab())
+        self.close_tab_action.setShortcut(QKeySequence("Ctrl+W"))
+        self.document_actions.extend([save_session, self.close_tab_action])
+        for label, shortcut, delta in (("Next Tab", "Ctrl+Tab", 1),
+                                       ("Previous Tab", "Ctrl+Shift+Tab", -1)):
+            action = file_menu.addAction(label, lambda checked=False, step=delta: self.cycle_tab(step))
+            action.setShortcut(QKeySequence(shortcut))
 
         toolbar = QToolBar("Document")
         self.addToolBar(toolbar)
@@ -1388,7 +1451,18 @@ class VelumWindow(QMainWindow):
         self.scroll_area = QScrollArea()
         self.scroll_area.setWidget(self.page_view)
         self.scroll_area.setWidgetResizable(False)
-        self.setCentralWidget(self.scroll_area)
+        self.tabs = QTabBar()
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabsClosable(True)
+        self.tabs.setExpanding(False)
+        self.tabs.currentChanged.connect(self.activate_document)
+        self.tabs.tabCloseRequested.connect(self.close_tab)
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.addWidget(self.tabs)
+        central_layout.addWidget(self.scroll_area)
+        self.setCentralWidget(central)
 
         self.syncing_edits = False
         self.edits_rows = {}
@@ -1426,8 +1500,8 @@ class VelumWindow(QMainWindow):
         view_menu.addAction(self.pages_dock.toggleViewAction())
         view_menu.addAction(self.edits_dock.toggleViewAction())
         view_menu.addSeparator()
-        view_menu.addAction("Fit Page", lambda: self.fit_view(False))
-        view_menu.addAction("Fit Width", lambda: self.fit_view(True))
+        self.document_actions.append(view_menu.addAction("Fit Page", lambda: self.fit_view(False)))
+        self.document_actions.append(view_menu.addAction("Fit Width", lambda: self.fit_view(True)))
         edit_menu = self.menuBar().addMenu("Edit")
         self.undo_action = edit_menu.addAction("Undo", lambda: self.step_history(-1))
         self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
@@ -1446,6 +1520,83 @@ class VelumWindow(QMainWindow):
 
         self.previous_button.setEnabled(False)
         self.next_button.setEnabled(False)
+        self.document_actions.extend([zoom_out, zoom_in, save_button, print_button, self.preview_button])
+        self.update_document_actions()
+
+    def update_document_actions(self):
+        has_document = self.document is not None
+        for action in self.document_actions:
+            action.setEnabled(has_document)
+        for widget in self.editing_widgets:
+            widget.setEnabled(has_document and self.output_document is None)
+        self.delete_selected_button.setEnabled(
+            has_document and self.output_document is None and bool(self.page_view.selected_objects)
+        )
+        self.page_number.setEnabled(has_document)
+        self.update_history_actions()
+
+    def cycle_tab(self, delta):
+        if self.documents:
+            self.tabs.setCurrentIndex((self.tabs.currentIndex() + delta) % len(self.documents))
+
+    def activate_document(self, index):
+        """Rebind the shared canvas and sidebars; no document state is copied."""
+        target = self.documents[index] if 0 <= index < len(self.documents) else DocumentContext()
+        if target is self.context:
+            return
+        self.thumbnail_timer.stop()
+        self.exit_output_preview()
+        self.context.current_page = self.page_number.value()
+        self.context.scroll = (self.scroll_area.horizontalScrollBar().value(),
+                               self.scroll_area.verticalScrollBar().value())
+        self.set_tool(None)
+        self.context = target
+        blocked = self.tabs.blockSignals(True)
+        self.tabs.setCurrentIndex(index)
+        self.tabs.blockSignals(blocked)
+        self.page_number.blockSignals(True)
+        self.page_number.setRange(1, self.document.page_count if self.document is not None else 1)
+        self.page_number.setValue(target.current_page)
+        self.page_number.blockSignals(False)
+        self.page_total.setText(f"of {self.document.page_count if self.document is not None else 0}")
+        if self.document is not None:
+            self.show_page(target.current_page)
+        else:
+            self.clear_canvas()
+        self.rebuild_thumbnails()
+        self.refresh_edits()
+        self.update_document_actions()
+        self.update_navigation()
+        self.scroll_area.horizontalScrollBar().setValue(target.scroll[0])
+        self.scroll_area.verticalScrollBar().setValue(target.scroll[1])
+
+    def clear_canvas(self):
+        self.page_view.page = None
+        self.page_view.pixmap = QPixmap()
+        self.page_view.selections = []
+        self.page_view.added_text = []
+        self.page_view.choice_marks = []
+        self.page_view.signatures = []
+        self.page_view.set_selected_objects([])
+        self.page_view.setFixedSize(640, 480)
+        self.page_view.update()
+
+    def close_tab(self, index=None):
+        if not self.documents:
+            return False
+        index = self.tabs.currentIndex() if index is None else index
+        if not 0 <= index < len(self.documents):
+            return False
+        self.activate_document(index)
+        if not self.confirm_unsaved():
+            return False
+        closing = self.documents.pop(index)
+        self.tabs.blockSignals(True)
+        self.tabs.removeTab(index)
+        self.tabs.blockSignals(False)
+        self.activate_document(min(index, len(self.documents) - 1))
+        closing.close()
+        return True
 
     def refresh_edits(self):
         """Rebuild review rows from session state; keep real object references in Python."""
@@ -1551,6 +1702,10 @@ class VelumWindow(QMainWindow):
         if self.session_path is not None:
             title += f" — {self.session_path.name}"
         self.setWindowTitle(title + (" *" if self.dirty else ""))
+        for index, context in enumerate(self.documents):
+            path = context.session_path or context.source_path
+            self.tabs.setTabText(index, path.name + (" *" if context.dirty else ""))
+            self.tabs.setTabToolTip(index, str(context.source_path))
         self.update_status()
 
     def update_status(self, selected=None):
@@ -1572,7 +1727,7 @@ class VelumWindow(QMainWindow):
         if not self.dirty:
             return True
         answer = QMessageBox.warning(
-            self, "Unsaved changes", "Save your changes before continuing?",
+            self, "Unsaved changes", f"Save changes to {self.source_path.name} before closing?",
             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
@@ -1658,8 +1813,6 @@ class VelumWindow(QMainWindow):
         self.edit_selected_item(ref)
 
     def open_pdf(self):
-        if not self.confirm_unsaved():
-            return
         path, _ = QFileDialog.getOpenFileName(
             self, "Open PDF", "", "PDF documents (*.pdf)"
         )
@@ -1686,8 +1839,6 @@ class VelumWindow(QMainWindow):
                 QMessageBox.warning(self, "Incorrect PDF password", "The password was not accepted. Try again.")
 
     def load_pdf_path(self, path, confirm=True):
-        if confirm and not self.confirm_unsaved():
-            return
         try:
             opened = self.open_pdf_with_password_prompt(path)
             if opened is None:
@@ -1708,37 +1859,17 @@ class VelumWindow(QMainWindow):
 
     def install_document(self, document, path, fingerprint, state, preview=None, page_number=1,
                          session_path=None, password=None):
-        """Adopt an already validated document and editable state as a clean baseline."""
-        self.exit_output_preview()
-        old_document, old_preview = self.document, self.preview_document
-        self.set_tool(None)
-        self.document = document
-        self.preview_document = preview
-        self.source_path = path
-        self.source_hash = fingerprint
-        self.source_password = password
-        self.session_path = session_path
-        for name, value in state_values(state).items():
-            setattr(self, name, value)
-        self.original_form_values = {}
-        self.signature_image = None
-        self.saved_state = self.edit_state()
-        self.reset_history()
-        self.object_clipboard = []
-        self.page_number.blockSignals(True)
-        self.page_number.setRange(1, document.page_count)
-        self.page_number.setValue(page_number)
-        self.page_number.blockSignals(False)
-        self.page_number.setEnabled(True)
-        self.page_total.setText(f"of {document.page_count}")
-        self.update_navigation()
-        self.show_page(page_number)
-        self.rebuild_thumbnails()
-        self.refresh_edits()
-        if old_preview is not None:
-            old_preview.close()
-        if old_document is not None:
-            old_document.close()
+        """Add a fully validated document as a new, independent clean tab."""
+        context = DocumentContext(
+            document=document, source_path=path, source_hash=fingerprint,
+            source_password=password, session_path=session_path, preview_document=preview,
+            current_page=page_number, **state_values(state),
+        )
+        self.documents.append(context)
+        self.tabs.blockSignals(True)
+        index = self.tabs.addTab((session_path or path).name)
+        self.tabs.blockSignals(False)
+        self.activate_document(index)
 
     def save_session(self):
         if not self.require_document():
@@ -1787,16 +1918,12 @@ class VelumWindow(QMainWindow):
         return True
 
     def open_session(self):
-        if not self.confirm_unsaved():
-            return
         filename, _ = QFileDialog.getOpenFileName(self, "Open VELUM Session", "", "VELUM sessions (*.velum)")
         if not filename:
             return
         self.load_session_path(filename, confirm=False)
 
     def load_session_path(self, filename, confirm=True):
-        if confirm and not self.confirm_unsaved():
-            return
         document = preview = None
         try:
             session_path = Path(filename).resolve()
@@ -1898,6 +2025,7 @@ class VelumWindow(QMainWindow):
     def show_page(self, page_number):
         if self.document is None:
             return
+        self.context.current_page = page_number
         display_document = self.output_document if self.output_document is not None else (
             self.preview_document if self.preview_document is not None else self.document
         )
@@ -2457,8 +2585,11 @@ class VelumWindow(QMainWindow):
 
     def is_source_path(self, path):
         target = Path(path)
-        return target.resolve() == self.source_path or (
-            target.exists() and target.samefile(self.source_path)
+        return any(
+            target.resolve() == context.source_path or (
+                target.exists() and target.samefile(context.source_path)
+            )
+            for context in self.documents if context.source_path is not None
         )
 
     def save_pdf(self):
@@ -2591,18 +2722,34 @@ class VelumWindow(QMainWindow):
         self.show_page(self.page_number.value())
 
     def closeEvent(self, event):
-        if not self.confirm_unsaved():
-            event.ignore()
-            return
+        original = self.context
+        # Ask about every dirty document before releasing any tab or document.
+        for index in range(len(self.documents)):
+            self.activate_document(index)
+            if not self.confirm_unsaved():
+                self.activate_document(next(i for i, context in enumerate(self.documents) if context is original))
+                event.ignore()
+                return
         self.thumbnail_timer.stop()
-        if self.output_document is not None:
-            self.output_document.close()
-        if self.preview_document is not None:
-            self.preview_document.close()
-        if self.document is not None:
-            self.document.close()
-        self.source_password = None
+        self.exit_output_preview()
+        self.clear_canvas()
+        for context in self.documents:
+            context.close()
+        self.documents.clear()
+        self.context = DocumentContext()
+        self.tabs.blockSignals(True)
+        while self.tabs.count():
+            self.tabs.removeTab(0)
+        self.tabs.blockSignals(False)
         event.accept()
+
+    def load_startup_paths(self, paths):
+        for argument in paths:
+            path = Path(argument)
+            if path.suffix.lower() == ".velum":
+                self.load_session_path(path)
+            elif path.suffix.lower() == ".pdf":
+                self.load_pdf_path(path)
 
 
 def main():
@@ -2614,9 +2761,5 @@ def main():
     window.show()
     arguments = app.arguments()[1:]
     if arguments:
-        path = Path(arguments[0])
-        if path.suffix.lower() == ".velum":
-            QTimer.singleShot(0, lambda: window.load_session_path(path))
-        elif path.suffix.lower() == ".pdf":
-            QTimer.singleShot(0, lambda: window.load_pdf_path(path))
+        QTimer.singleShot(0, lambda: window.load_startup_paths(arguments))
     sys.exit(app.exec())
