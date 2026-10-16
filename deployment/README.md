@@ -54,6 +54,21 @@ The supplied artwork remains unchanged. Packages contain `THIRD-PARTY-NOTICES.tx
 
 Source acceptance includes synthetic rich formatting, lists/alignment, v1 migration/v2 round-trip, page markup, redaction ordering, all four rotations, ruler/scroll alignment, exact geometry/nudges, guides/grid exclusion, snap priority/cache and Quick Text. Run the suite with `QT_QPA_PLATFORM=windows` for installed-font/native-DPI verification; headless offscreen checks supplement it. `verify_form_geometry.py <pdf> --report <path>` can inspect an authorized real form read-only and verify vector snap targets and unchanged source SHA-256. Do not bundle that PDF or its screenshots.
 
+## Verified 0.3.0 beta release
+
+Application source was frozen at `ca35ef6` before either architecture build. Both use CPython 3.13.9, PySide6 6.12.0, PyMuPDF 1.28.2 and Nuitka 4.2.2. The native Windows Qt suite passed 31 tests in each environment. One final full build succeeded per architecture with the existing low-memory settings.
+
+| Target | Native payload audit | Runtime verification | Installer lifecycle |
+|---|---|---|---|
+| ARM64 | 69 PE binaries, all `0xAA64` | Sanitized launches passed | Isolated install/launch/uninstall passed |
+| x64 | 71 PE binaries, all `0x8664` | Sanitized launches passed under Windows x64 emulation on ARM64 | Isolated install/launch/uninstall passed |
+
+The separate x64 Python was installed from the official [CPython 3.13.9 release](https://www.python.org/downloads/release/python-3139/), preserving ARM64 Python and the original venv. The downloaded installer had a valid Python Software Foundation signature and matched the published MD5. On this ARM64 host, `platform.machine()` also reports ARM64 inside x64 Python; the scripts therefore qualify the interpreter and native dependencies by their actual PE headers.
+
+The normal local installation is ARM64 0.3.0. Start Menu, the existing desktop shortcut and default `.velum` shell opening were verified against that installed executable. The x64 test install was removed without altering the production association. Synthetic user files survived both isolated uninstalls. No ordinary PDF association was registered.
+
+Final artifacts, SHA-256 values and verification details are recorded under ignored `release/` in `SHA256SUMS.txt` and `BUILD-REPORT.md`. They are unsigned beta artifacts; third-party notices do not establish public redistribution clearance. Physical printing, a complete manual feature pass and testing on native x64 hardware remain outside the checks performed here.
+
 ## References
 
 - [Qt deployment wrapper](https://doc.qt.io/qtforpython-6/deployment/deployment-pyside6-deploy.html)
