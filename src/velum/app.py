@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFontComboBox,
     QFormLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -52,6 +53,33 @@ class TextFitError(ValueError):
         self.required_width = width
         self.required_height = height
         self.width_overflow = width_overflow
+
+
+class PdfPasswordRequired(ValueError):
+    """The PDF needs a password before its pages can be read."""
+
+
+class PdfPasswordRejected(ValueError):
+    """The supplied PDF password was not accepted."""
+
+
+def open_authenticated_pdf(path, password=None):
+    """Open a PDF and authenticate it without retaining credentials on disk."""
+    document = pymupdf.open(str(path))
+    try:
+        if not document.is_pdf:
+            raise ValueError("Choose a PDF document.")
+        if document.needs_pass:
+            if password is None:
+                raise PdfPasswordRequired("This PDF requires a password.")
+            if not document.authenticate(password):
+                raise PdfPasswordRejected("The PDF password was not accepted.")
+        if document.page_count < 1:
+            raise ValueError("Choose a PDF with at least one page.")
+        return document
+    except Exception:
+        document.close()
+        raise
 
 
 def render_text(text, family, font_size, rect, rotation):
@@ -376,12 +404,13 @@ def apply_form_values(document, values):
         raise ValueError("Form fields have changed in the source PDF. Reopen it and fill again.")
 
 
-def create_processed_document(source_path, selections, form_values, added_text, choice_marks, signatures):
+def create_processed_document(source_path, selections, form_values, added_text, choice_marks, signatures,
+                              password=None):
     """Return a fresh processed document; the caller must close it."""
-    document = pymupdf.open(str(source_path))
+    document = open_authenticated_pdf(source_path, password)
     try:
-        if not document.is_pdf or document.needs_pass:
-            raise ValueError("The source must be an accessible, unencrypted PDF.")
+        if password is not None and not document.permissions & pymupdf.PDF_PERM_MODIFY:
+            raise PermissionError("The supplied password does not permit editing this PDF.")
         apply_form_values(document, form_values)
         # Widget values and appearances must become page content before redaction.
         # Only the output/preview copy is flattened; the original remains fillable.
@@ -1219,6 +1248,7 @@ class VelumWindow(QMainWindow):
         self.document = None
         self.source_path = None
         self.source_hash = None
+        self.source_password = None
         self.session_path = None
         self.zoom = 1.25
         self.selections = {}
@@ -1637,14 +1667,32 @@ class VelumWindow(QMainWindow):
             return
         self.load_pdf_path(path, confirm=False)
 
+    def open_pdf_with_password_prompt(self, path):
+        """Return (document, password), or None if password entry is cancelled."""
+        try:
+            return open_authenticated_pdf(path), None
+        except PdfPasswordRequired:
+            pass
+        while True:
+            password, accepted = QInputDialog.getText(
+                self, "PDF password", f"Enter the password for {Path(path).name}:",
+                QLineEdit.EchoMode.Password,
+            )
+            if not accepted:
+                return None
+            try:
+                return open_authenticated_pdf(path, password), password
+            except PdfPasswordRejected:
+                QMessageBox.warning(self, "Incorrect PDF password", "The password was not accepted. Try again.")
+
     def load_pdf_path(self, path, confirm=True):
         if confirm and not self.confirm_unsaved():
             return
         try:
-            document = pymupdf.open(path)
-            if not document.is_pdf or document.needs_pass or document.page_count < 1:
-                document.close()
-                raise ValueError("Choose an accessible, unencrypted PDF with at least one page.")
+            opened = self.open_pdf_with_password_prompt(path)
+            if opened is None:
+                return
+            document, password = opened
             try:
                 fingerprint = source_fingerprint(path)
                 document[0].get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom))
@@ -1656,9 +1704,10 @@ class VelumWindow(QMainWindow):
             return
 
         self.install_document(document, Path(path).resolve(), fingerprint,
-                              snapshot_state({}, {}, {}, {}, {}))
+                              snapshot_state({}, {}, {}, {}, {}), password=password)
 
-    def install_document(self, document, path, fingerprint, state, preview=None, page_number=1, session_path=None):
+    def install_document(self, document, path, fingerprint, state, preview=None, page_number=1,
+                         session_path=None, password=None):
         """Adopt an already validated document and editable state as a clean baseline."""
         self.exit_output_preview()
         old_document, old_preview = self.document, self.preview_document
@@ -1667,6 +1716,7 @@ class VelumWindow(QMainWindow):
         self.preview_document = preview
         self.source_path = path
         self.source_hash = fingerprint
+        self.source_password = password
         self.session_path = session_path
         for name, value in state_values(state).items():
             setattr(self, name, value)
@@ -1775,13 +1825,15 @@ class VelumWindow(QMainWindow):
             path = path.resolve()
             if source_fingerprint(path) != expected:
                 raise ValueError("The source PDF SHA-256 does not match this session. Current work was kept.")
-            document = pymupdf.open(path)
-            if not document.is_pdf or document.needs_pass or document.page_count < 1:
-                raise ValueError("The session source must be an accessible, unencrypted PDF.")
+            opened = self.open_pdf_with_password_prompt(path)
+            if opened is None:
+                return
+            document, password = opened
             state = load_session_state(payload.get("state"), document)
             values = state_values(state)
             preview = create_processed_document(
-                path, {}, values["form_values"], values["added_text"], values["choice_marks"], values["signatures"]
+                path, {}, values["form_values"], values["added_text"], values["choice_marks"],
+                values["signatures"], password=password,
             )
             page = payload.get("page", 1)
             if type(page) is not int or not 1 <= page <= document.page_count:
@@ -1789,7 +1841,8 @@ class VelumWindow(QMainWindow):
             preview[page - 1].get_pixmap(matrix=pymupdf.Matrix(self.zoom, self.zoom))
             if source_fingerprint(path) != expected:
                 raise ValueError("The source PDF changed while loading the session.")
-            self.install_document(document, path, expected, state, preview, page, session_path)
+            self.install_document(document, path, expected, state, preview, page, session_path,
+                                  password=password)
             document = preview = None  # Ownership transferred to the window.
         except Exception as error:
             QMessageBox.critical(self, "Cannot open session", str(error))
@@ -2231,6 +2284,7 @@ class VelumWindow(QMainWindow):
         document = create_processed_document(
             self.source_path, self.selections if redact else {},
             self.form_values, self.added_text, self.choice_marks, self.signatures,
+            password=self.source_password,
         )
         if document.page_count != self.document.page_count:
             document.close()
@@ -2423,7 +2477,11 @@ class VelumWindow(QMainWindow):
             if self.is_source_path(target):
                 raise ValueError("Choose a different filename. The source PDF cannot be overwritten.")
             with self.processed_document() as processed:
-                processed.save(target, incremental=False, garbage=4, deflate=True)
+                processed.save(
+                    target, incremental=False, garbage=4, deflate=True,
+                    encryption=(pymupdf.PDF_ENCRYPT_KEEP if self.source_password is not None
+                                else pymupdf.PDF_ENCRYPT_NONE),
+                )
         except Exception as error:
             QMessageBox.critical(self, "Cannot save PDF", str(error))
             return False
@@ -2436,6 +2494,8 @@ class VelumWindow(QMainWindow):
         if not self.require_document():
             return
         try:
+            if self.source_password is not None and not self.document.permissions & pymupdf.PDF_PERM_PRINT:
+                raise PermissionError("The supplied password does not permit printing this PDF.")
             with self.processed_document() as processed:
                 printer = QPrinter(QPrinter.PrinterMode.HighResolution)
                 printer.setDocName(f"{self.source_path.stem}_edited")
@@ -2541,6 +2601,7 @@ class VelumWindow(QMainWindow):
             self.preview_document.close()
         if self.document is not None:
             self.document.close()
+        self.source_password = None
         event.accept()
 
 
